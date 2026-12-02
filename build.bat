@@ -5,8 +5,7 @@ set DEST=C:\KinetikApps\Kinetik Stats\KinetikStats
 set OLD=C:\KinetikApps\Kinetik Stats\Old Versions
 rem Builds KinetikStats.exe (Kinetik Stats) on .NET 8: one exe, with LibreHardwareMonitor built in. Needs the .NET 8 SDK
 rem to build, and the .NET 8 Desktop Runtime to run.
-rem "build.bat package" also makes KinetikStats.zip for a release, and Kinetik.zip,
-rem the same build named Kinetik.exe, which Kinetik 3.2 and earlier need to update themselves to Kinetik Stats.
+rem "build.bat package" also makes KinetikStats.zip and KinetikStats-portable.zip for a release.
 set OUT=%LOCALAPPDATA%\Kinetik\Build\publish-KinetikStats
 dotnet publish KinetikStats.csproj -c Release -nologo -v q -p:PublishSingleFile=true -o "%OUT%" || exit /b 1
 copy /y "%OUT%\KinetikStats.exe" KinetikStats.new.exe >nul || exit /b 1
@@ -28,7 +27,7 @@ rem Packaging reads the exe from this folder: copy it in for the zip, then take 
 copy /y "%DEST%\KinetikStats.exe" KinetikStats.exe >nul || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File package.ps1 -App KinetikStats
 if errorlevel 1 (del KinetikStats.exe & exit /b 1)
-powershell -NoProfile -ExecutionPolicy Bypass -File package-bridge.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File package-portable.ps1
 if errorlevel 1 (del KinetikStats.exe & exit /b 1)
 del KinetikStats.exe
 exit /b 0

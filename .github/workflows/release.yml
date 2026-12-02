@@ -1,0 +1,96 @@
+name: Release
+
+# Two kinds of release, both built here, never by hand:
+#   dev   Push to the dev branch. Publishes a pre-release tagged vX.Y.Z-dev.N (X.Y.Z is the version in KinetikStats.cs,
+#         N the run number). Pre-releases are not "latest"; the app offers them only to users who opt in to test versions.
+#   full  Push a tag like v5.0.5 (GitHub Desktop: Branch > Create tag, then push). The tag must match KinetikStats.cs.
+# You can also start it from the Actions tab: on dev it makes a dev pre-release, on a tag it makes the full release.
+# The exe is not signed: the signing certificate lives only on the maintainer's PC.
+on:
+  push:
+    branches: [dev]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Work out the version
+        id: version
+        shell: pwsh
+        run: |
+          $file = Join-Path $PWD 'KinetikStats.cs'
+          $text = [IO.File]::ReadAllText($file)
+          $m = [regex]::Match($text, 'AssemblyInformationalVersion\("([^"]+)"\)')
+          if (-not $m.Success) { throw 'No AssemblyInformationalVersion in KinetikStats.cs' }
+          $code = $m.Groups[1].Value
+          if ($code -notmatch '^\d+\.\d+\.\d+$') { throw "KinetikStats.cs version is $code; expected X.Y.Z" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($version -ne $code) { throw "Tag is $version but KinetikStats.cs is $code. Bump the version first." }
+            $pre = 'false'
+          } elseif ($env:GITHUB_REF_NAME -eq 'dev') {
+            $version = "$code-dev.${{ github.run_number }}"
+            $pre = 'true'
+            # The dev exe carries its suffix so the in-app updater can tell it from the release of the same number.
+            $text = $text.Replace('AssemblyInformationalVersion("' + $code + '")', 'AssemblyInformationalVersion("' + $version + '")')
+            [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding($false)))
+          } else {
+            throw "Releases are made from the dev branch or from a v* tag, not from $env:GITHUB_REF_NAME."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$pre" >> $env:GITHUB_OUTPUT
+
+      - name: Test
+        shell: pwsh
+        run: python -I tests/run-tests.py
+
+      - name: Build
+        shell: pwsh
+        run: |
+          dotnet publish KinetikStats.csproj -c Release -nologo -v q -p:PublishSingleFile=true -o publish
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
+          Copy-Item publish/KinetikStats.exe KinetikStats.exe
+
+      - name: Package
+        shell: pwsh
+        run: |
+          ./package.ps1 -App KinetikStats
+          ./package-portable.ps1
+          # The updater checks this line in the release notes before it installs.
+          $stats = (Get-FileHash KinetikStats.exe -Algorithm SHA256).Hash
+          $lines = @('SHA-256 of `KinetikStats.exe`: `' + $stats + '`', '')
+          if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { $lines += 'Development build from the dev branch (commit ${{ github.sha }}). Not for general use.'; $lines += '' }
+          $lines += 'This build is not code signed.'
+          $lines | Set-Content release-body.md -Encoding UTF8
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Kinetik Stats ${{ steps.version.outputs.version }}
+          body_path: release-body.md
+          generate_release_notes: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          draft: false
+          files: |
+            KinetikStats.zip
+            KinetikStats.zip.sha256
+            KinetikStats-portable.zip
+            KinetikStats-portable.zip.sha256
+            release-manifest.json

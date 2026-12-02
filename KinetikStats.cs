@@ -320,6 +320,13 @@ class Settings
 
     void LoadCore()
     {
+        if (Program.PortableDir != null) // portable: a settings file beside the exe, no registry
+        {
+            var file = Program.PortableSettingsFile;
+            if (File.Exists(file)) { Profiles.Import(this, File.ReadAllText(file)); if (SettingsVersion < 2) SettingsVersion = CurrentVersion; }
+            else Sanitize();
+            return;
+        }
         using (var k = Registry.CurrentUser.OpenSubKey(Key))
         {
             if (k == null) return;
@@ -352,6 +359,17 @@ class Settings
     {
         if (Unreadable || KinetikSuite.RegistryFiles.CannotSave) return;
         Sanitize();
+        if (Program.PortableDir != null)
+        {
+            try
+            {
+                var file = Program.PortableSettingsFile; Directory.CreateDirectory(Path.GetDirectoryName(file));
+                var temp = file + ".tmp"; File.WriteAllText(temp, Profiles.Export(this, true)); // temp file first, then replace
+                if (File.Exists(file)) File.Replace(temp, file, null); else File.Move(temp, file);
+            }
+            catch (Exception ex) { Program.Log(ex); }
+            return;
+        }
         using (var k = Registry.CurrentUser.CreateSubKey(Key))
             foreach (var f in Fields())
             {
@@ -366,7 +384,8 @@ class Settings
 
     public void ResetToDefaults()
     {
-        Registry.CurrentUser.DeleteSubKeyTree(Key, false);
+        if (Program.PortableDir != null) { try { File.Delete(Program.PortableSettingsFile); } catch { } }
+        else Registry.CurrentUser.DeleteSubKeyTree(Key, false);
         var d = new Settings();
         foreach (var f in Fields()) f.SetValue(this, f.GetValue(d));
     }
@@ -412,6 +431,7 @@ class Snapshot
     public double FpsLow = double.NaN, FpsLow01 = double.NaN; // 1% / 0.1% lows over the last 10 seconds
     public double FrameTime = double.NaN;                       // average frame time over the last second, ms
     public double[] FrameGraph = new double[0];                 // worst frame time per slice of the last 3 s, 0-100
+    public double FrameGraphTop = 33.3;                         // frame time in ms that FrameGraph's 100 stands for
     public double Latency = double.NaN;                         // Reflex simulation start → present end, ms
     public int GamePid; public string GameName = "";            // the game in front, if one is
     public Rectangle GameScreen;                                // and the bounds of the monitor it's on
@@ -843,9 +863,9 @@ class FpsMeter
     // Frame pacing of the process: 1% and 0.1% lows over the last 10 seconds (the frame rate that 99% / 99.9% of
     // frames beat), the average frame time over the last second, and the worst frame time in each tenth of a second
     // over the last 3 seconds, scaled 0-100 for a little graph.
-    public void ReadPacing(int pid, out double low1, out double low01, out double frameMs, out double[] graph)
+    public void ReadPacing(int pid, out double low1, out double low01, out double frameMs, out double[] graph, out double graphTop)
     {
-        low1 = low01 = frameMs = double.NaN; graph = new double[0];
+        low1 = low01 = frameMs = double.NaN; graph = new double[0]; graphTop = 1000.0 / 30;
         long now = Stopwatch.GetTimestamp(), f = Stopwatch.Frequency;
         lock (procs)
         {
@@ -876,6 +896,7 @@ class FpsMeter
             frameMs = lastSecond.Count > 0 ? lastSecond.Average() : ms[ms.Length - 1];
             double top = Math.Max(1000.0 / 30, worst.Max()); // a 30 fps frame fills a third at most, so spikes stand out
             graph = worst.Select(v => Math.Min(100, v * 100 / top)).ToArray();
+            graphTop = top;
         }
     }
 
@@ -1181,7 +1202,7 @@ class Sampler
         if (pacing)
         {
             double[] graph;
-            fpsMeter.ReadPacing(pid, out s.FpsLow, out s.FpsLow01, out s.FrameTime, out graph);
+            fpsMeter.ReadPacing(pid, out s.FpsLow, out s.FpsLow01, out s.FrameTime, out graph, out s.FrameGraphTop);
             s.FrameGraph = graph;
         }
         if (c.Wants("Latency")) s.Latency = fpsMeter.ReadLatency(pid);
@@ -2321,6 +2342,11 @@ static class Program
 
     // "Kinetik settings.kinetik" next to the exe: a backup that stays with the app folder, so it survives a Windows
     // reinstall as long as the folder is kept. Run from Program Files, that's C:\Program Files\Kinetik.
+    // Portable mode (see KinetikSuite.PortableMode): the data folder beside the exe, or null.
+    public static readonly string PortableDir = KinetikSuite.PortableMode.Dir(Path.GetDirectoryName(Application.ExecutablePath));
+    public static string DataPath(string usual, string name) { return KinetikSuite.PortableMode.Pick(PortableDir, usual, name); }
+    public static string PortableSettingsFile { get { return PortableDir == null ? null : Path.Combine(PortableDir, "settings.kinetik"); } }
+
     public static string FolderBackup { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "Kinetik Stats settings.kinetik"); } }
     static string LegacyFolderBackup { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "Kinetik settings.kinetik"); } }
 
@@ -2365,11 +2391,12 @@ static class Program
         Carry(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Kinetik"), GameWatch.DataDir);
         Carry(LegacyFolderBackup, FolderBackup);
     }
-    static string PcHistoryPath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats", "Timeline.json"); } }
+    static string PcHistoryPath { get { return DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats", "Timeline.json"), "Timeline.json"); } }
 
     // A fresh Windows has no saved settings ("Order" is always written by Settings.Save), so offer the folder backup.
     static void OfferFolderRestore()
     {
+        if (PortableDir != null) return;
         try
         {
             using (var k = Registry.CurrentUser.OpenSubKey(Settings.Key))
@@ -2485,6 +2512,7 @@ static class Program
     // Deleting the old elevated logon task needs admin, so that part waits until Kinetik runs as administrator.
     public static void MigrateLegacy()
     {
+        if (PortableDir != null) return; // a portable copy starts clean and touches nothing outside its folder
         try
         {
             // Settings: copied from the newest old key there is, once.
@@ -2821,7 +2849,7 @@ class StatsBar : Form
             Theme.Use(); // the Kinetik apps' theme may have changed in another app
             barItem.Checked = Cfg.ShowBar;
             widgetItem.Checked = Cfg.WidgetShow; unlockItem.Visible = Cfg.WidgetShow && Cfg.WidgetLocked;
-            overlayItem.Checked = Cfg.OverlayShow || Watch.AutoOverlay; overlayItem.ShortcutKeyDisplayString = Cfg.OverlayHotkey ? "Ctrl+Shift+F10" : null;
+            overlayItem.Checked = KinetikSuite.OverlayPolicy.Show(Cfg.OverlayShow, Cfg.OverlayAuto, Watch.AutoOverlay); overlayItem.ShortcutKeyDisplayString = Cfg.OverlayHotkey ? "Ctrl+Shift+F10" : null;
             benchItem.Checked = Watch.IsRecording; benchItem.Text = Watch.IsRecording ? "Stop recording benchmark" : "Record benchmark";
             benchItem.ShortcutKeyDisplayString = Cfg.BenchHotkey ? "Ctrl+Shift+F11" : null;
             dashItem.Visible = Cfg.Dashboard; dashItem.ShortcutKeyDisplayString = Cfg.DashboardHotkey ? "Ctrl+Shift+F9" : null;
@@ -2835,7 +2863,7 @@ class StatsBar : Form
                 profilesItem.DropDownItems.Add(n, null, (s2, e2) => { if (Profiles.Load(Cfg, n)) { if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.Close(); Render(true); } });
             }
             if (profilesItem.DropDownItems.Count == 0) profilesItem.DropDownItems.Add(new ToolStripMenuItem("Save one in Settings → General") { Enabled = false });
-            unlockOverlay.Visible = Cfg.OverlayShow && Cfg.OverlayLocked;
+            unlockOverlay.Visible = KinetikSuite.OverlayPolicy.Show(Cfg.OverlayShow, Cfg.OverlayAuto, Watch.AutoOverlay) && Cfg.OverlayLocked;
         };
         menu.Items.Add("Refresh batteries now", null, (s, e) => ThreadPool.QueueUserWorkItem(_ => Sampler.ReadBatteries()));
         if (!Program.IsAdmin) menu.Items.Add("Restart as administrator (CPU temp)", null, (s, e) => Program.RestartAsAdmin());
@@ -3288,6 +3316,7 @@ class StatsBar : Form
         public string Id; public double Act; // what the icon's animation follows
         public List<Part> Parts = new List<Part>();
         public double[] Bars; public Color BarColor;
+        public bool LineGraph; public double GuidePct, SpikePct; // line chart (overlay): 60 fps guide and spike threshold, 0-100 like Bars
         public bool Solo; public float IconSize; // Solo: a column to itself, with a taskbar-icon-sized icon
         public bool IsSep; public float Mark; // divider: size of the line / dot
         public float W, X, Y; // width, and where it was last drawn
@@ -3324,6 +3353,8 @@ class StatsBar : Form
     }
 
     // The stats in ids that isOn accepts, as segments. Shared with the game overlay, which can force text labels.
+    public const double SpikeMs = 25; // frames slower than this are marked on the overlay's frame time line
+
     public List<Seg> BuildSegments(Snapshot s, Color val, Color dim, List<string> ids, Func<string, bool> isOn, bool textLabels)
     {
         var c = Cfg;
@@ -3409,7 +3440,11 @@ class StatsBar : Form
                 case "FrameTime":
                 {
                     var sg = seg();
-                    if (s.FrameGraph.Length > 0) { sg.Bars = s.FrameGraph; sg.BarColor = info.Color; }
+                    if (s.FrameGraph.Length > 0)
+                    {
+                        sg.Bars = s.FrameGraph; sg.BarColor = info.Color;
+                        sg.LineGraph = true; sg.GuidePct = KinetikSuite.FrameGraphMath.Pct(16.7, s.FrameGraphTop); sg.SpikePct = KinetikSuite.FrameGraphMath.Pct(SpikeMs, s.FrameGraphTop); // the overlay draws a line; the taskbar keeps bars
+                    }
                     sg.Parts.Add(new Part { Text = double.IsNaN(s.FrameTime) ? "-- ms" : s.FrameTime.ToString("0.0") + " ms", Template = "88.8 ms", Color = double.IsNaN(s.FrameTime) ? dim : val, Bold = !double.IsNaN(s.FrameTime) });
                     segs.Add(sg);
                     break;
@@ -3993,7 +4028,12 @@ class StatsBar : Form
 
     void SyncOverlay()
     {
-        bool show = Cfg.OverlayShow || Watch.AutoOverlay;
+        if (Cfg.OverlayAuto && Cfg.OverlayShow) // automatic mode replaces the always-on switch
+        {
+            Cfg.OverlayShow = false; Cfg.Save();
+            BeginInvoke((Action)(() => NotifySettings("Overlay")));
+        }
+        bool show = KinetikSuite.OverlayPolicy.Show(Cfg.OverlayShow, Cfg.OverlayAuto, Watch.AutoOverlay);
         if (overlay != null && !show) { overlay.Close(); overlay.Dispose(); overlay = null; }
         if (show && overlay == null) { overlay = new OverlayForm(this); overlay.Show(); }
     }
@@ -4061,7 +4101,7 @@ class StatsBar : Form
 
     public void ToggleOverlay()
     {
-        if (!Cfg.OverlayShow && Watch.AutoOverlay) { Watch.Suppress(); Render(true); } // hides it for this game
+        if (Cfg.OverlayAuto) { Watch.ToggleAuto(); Render(true); } // automatic mode: hides or shows it for the current game only
         else SetOverlay(!Cfg.OverlayShow);
     }
 
@@ -4179,7 +4219,7 @@ class GameWatch
     readonly StatsBar bar;
     Settings c { get { return bar.Cfg; } }
     // Documents\Kinetik: Sessions.csv, and recorded benchmarks in Benchmarks.
-    public static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Kinetik Stats"); } }
+    public static string DataDir { get { return Program.DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Kinetik Stats"), "Sessions"); } }
     public static string BenchDir { get { return Path.Combine(DataDir, "Benchmarks"); } }
 
     public GameWatch(StatsBar bar) { this.bar = bar; }
@@ -4193,6 +4233,13 @@ class GameWatch
     DateTime lastGameAt = DateTime.MinValue;
 
     // The hotkey hides an automatically shown overlay until that game closes.
+    // Hotkey in automatic mode: hides the overlay for the game in front, or brings it back. No game, no change.
+    public void ToggleAuto()
+    {
+        if (AutoOverlay) Suppress();
+        else if (InGame) { suppressedPid = 0; AutoOverlay = true; }
+    }
+
     public void Suppress() { suppressedPid = cur != null ? cur.Pid : -1; AutoOverlay = false; }
 
     // ---- sessions
@@ -6132,7 +6179,7 @@ static class PcHistory
     [DllImport("powrprof.dll")] static extern uint PowerReadFriendlyName(IntPtr root, IntPtr scheme, IntPtr sub, IntPtr setting, byte[] buffer, ref uint size);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
 
-    static string FilePath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats", "Timeline.json"); } }
+    static string FilePath { get { return Program.DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats", "Timeline.json"), "Timeline.json"); } }
 
     // Looks a minute after starting, then every 3 hours, while Settings → Timeline → Notice changes is on.
     public static void Start(Func<bool> enabled)
@@ -6863,7 +6910,7 @@ static class ScreenTime
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr l);
     const uint QueryLimited = 0x1000; // PROCESS_QUERY_LIMITED_INFORMATION
 
-    public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats", "ScreenTime"); } }
+    public static string Dir { get { return Program.DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats", "ScreenTime"), "ScreenTime"); } }
 
     // Watches while Settings → Screen time → Keep screen time is on.
     public static void Start(Func<bool> on)
@@ -7378,14 +7425,14 @@ static class Updates
 // Settings as text: one "Name=value" line per setting, the same values as in the registry.
 static class Profiles
 {
-    public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KinetikStats", "Profiles"); } }
+    public static string Dir { get { return Program.DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KinetikStats", "Profiles"), "Profiles"); } }
 
-    public static string Export(Settings c)
+    public static string Export(Settings c, bool all = false)
     {
         var sb = new StringBuilder("# Kinetik Stats settings " + Updates.Current + "\r\n");
         foreach (var f in typeof(Settings).GetFields(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (f.Name == "WebKey") continue; // a profile may be shared; the dashboard link's secret stays on this PC
+            if (f.Name == "WebKey" && !all) continue; // a profile may be shared; the dashboard link's secret stays on this PC
             var v = f.GetValue(c);
             string text = v is bool ? ((bool)v ? "1" : "0") : v is int ? ((int)v).ToString(CultureInfo.InvariantCulture)
                         : v is float ? ((float)v).ToString(CultureInfo.InvariantCulture) : v is Color ? ((Color)v).ToArgb().ToString(CultureInfo.InvariantCulture)
@@ -7611,7 +7658,7 @@ static class Shortcuts
     // A multi-size .ico of the chip logo in the chosen colour, for the shortcut (the exe's own icon is fixed at build time).
     static string IconFile(int style)
     {
-        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats");
+        var dir = Program.DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats"), "Icons");
         Directory.CreateDirectory(dir);
         if ((new DirectoryInfo(dir).Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Icon folder is redirected");
         var path = Path.Combine(dir, "icon-" + style + ".v2.ico");
@@ -9492,6 +9539,24 @@ class OverlayForm : Form
 
     float Measure(string text, bool isBold) { return Measure(text, isBold ? bold : font); }
 
+    // Frame time as a filled line with a dashed 60 fps guide and a dot on every spike, in the box (x, y, w, h).
+    void DrawFrameLine(Graphics g, StatsBar.Seg seg, float x, float y, float w, float h, Color spike, Color guide)
+    {
+        int n = seg.Bars.Length;
+        var pts = new PointF[n];
+        for (int i = 0; i < n; i++) pts[i] = new PointF(x + i * w / (n - 1), y + h - h * (float)seg.Bars[i] / 100f);
+        float gy = y + h - h * (float)seg.GuidePct / 100f, lw = Math.Max(1.2f, u * 1.3f);
+        var fill = new PointF[n + 2];
+        fill[0] = new PointF(x, y + h); Array.Copy(pts, 0, fill, 1, n); fill[n + 1] = new PointF(x + w, y + h);
+        using (var br = new SolidBrush(Color.FromArgb(64, seg.BarColor))) g.FillPolygon(br, fill);
+        using (var pen = new Pen(Color.FromArgb(150, guide), Math.Max(1f, u)) { DashStyle = DashStyle.Dash }) g.DrawLine(pen, x, gy, x + w, gy);
+        using (var pen = new Pen(seg.BarColor, lw) { LineJoin = LineJoin.Round }) g.DrawLines(pen, pts);
+        float r = lw * 1.4f;
+        using (var br = new SolidBrush(spike))
+            for (int i = 0; i < n; i++) if (seg.Bars[i] > seg.SpikePct) g.FillEllipse(br, pts[i].X - r, pts[i].Y - r, 2 * r, 2 * r);
+        using (var br = new SolidBrush(seg.BarColor)) g.FillEllipse(br, pts[n - 1].X - r, pts[n - 1].Y - r, 2 * r, 2 * r);
+    }
+
     void Draw()
     {
         var bmp = surface.Canvas(winW, winH);
@@ -9529,7 +9594,13 @@ class OverlayForm : Form
                     else seg.Icon(g, ir, seg.IconColor);
                     sx += iconSz + iconGap;
                 }
-                if (seg.Bars != null)
+                if (seg.Bars != null && seg.LineGraph && seg.Bars.Length > 1)
+                {
+                    float gw = seg.Bars.Length * (barW + barGap) - barGap, gy = (winH - iconSz) / 2;
+                    DrawFrameLine(g, seg, sx, gy, gw, iconSz, c.WarnColor, Color.FromArgb(160, 160, 170));
+                    sx += gw;
+                }
+                else if (seg.Bars != null)
                 {
                     float by = (winH - iconSz) / 2;
                     using (var bg = new SolidBrush(Color.FromArgb(60, seg.BarColor))) using (var fg = new SolidBrush(seg.BarColor))
@@ -10503,6 +10574,11 @@ static class Theme
     static readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
     static string family;
 
+    // Display scaling (1.0 at 96 dpi) for the settings window. Fonts scale by themselves; sizes and offsets drawn in pixels use S().
+    public static float K = 1f;
+    public static int S(int px) { return (int)Math.Round(px * K); }
+    public static float S(float px) { return px * K; }
+
     public static string Family
     {
         get
@@ -10598,7 +10674,7 @@ class Toggle : Control
     public Toggle()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
-        Size = new Size(44, 22); Cursor = Cursors.Hand; BackColor = Color.Transparent;
+        Size = new Size(Theme.S(44), Theme.S(22)); Cursor = Cursors.Hand; BackColor = Color.Transparent;
     }
     protected override void OnClick(EventArgs e) { On = !On; if (Changed != null) Changed(this, e); base.OnClick(e); }
     protected override void OnPaint(PaintEventArgs e)
@@ -10625,7 +10701,7 @@ class Swatch : Control
     public Swatch()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
-        Size = new Size(44, 24); Cursor = Cursors.Hand; BackColor = Color.Transparent;
+        Size = new Size(Theme.S(44), Theme.S(24)); Cursor = Cursors.Hand; BackColor = Color.Transparent;
     }
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -10648,7 +10724,7 @@ class Slider : Control
     {
         this.min = min; this.max = max; this.value = Math.Max(min, Math.Min(max, value));
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
-        Size = new Size(230, 26); Cursor = Cursors.Hand; BackColor = Theme.Card; TabStop = true;
+        Size = new Size(Theme.S(230), Theme.S(26)); Cursor = Cursors.Hand; BackColor = Theme.Card; TabStop = true;
     }
 
     public int Value
@@ -10764,19 +10840,19 @@ class Row : Panel
     bool first = true, last = true;
     static readonly StringFormat Clip = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
     public bool First { get { return first; } set { first = value; Invalidate(); } }
-    public bool Last { get { return last; } set { last = value; Margin = new Padding(0, 0, 0, value ? 6 : 0); Invalidate(); } }
+    public bool Last { get { return last; } set { last = value; Margin = new Padding(0, 0, 0, value ? Theme.S(6) : 0); Invalidate(); } }
     public Row(IconFn icon, Color iconColor, string title, string desc, Control right, int width)
     {
         this.icon = icon; this.iconColor = iconColor; this.title = title; this.desc = desc; this.right = right;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Size = new Size(width, string.IsNullOrEmpty(desc) ? 50 : 60);
-        Margin = new Padding(0, 0, 0, 6);
+        Size = new Size(width, Theme.S(string.IsNullOrEmpty(desc) ? 50 : 60));
+        Margin = new Padding(0, 0, 0, Theme.S(6));
         BackColor = Theme.Card;
         if (right != null)
         {
             // Keeps a control whose size changes (an auto-sizing panel settling on adding, or a button whose text
             // changes) right-aligned and centred, and re-trims the text beside it.
-            Action place = () => { right.Location = new Point(Width - right.Width - 16, (Height - right.Height) / 2); Invalidate(); };
+            Action place = () => { right.Location = new Point(Width - right.Width - Theme.S(16), (Height - right.Height) / 2); Invalidate(); };
             right.SizeChanged += (s, e) => place();
             right.Anchor = AnchorStyles.Right;
             Controls.Add(right);
@@ -10787,17 +10863,24 @@ class Row : Panel
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Theme.Bg);
-        using (var path = Theme.RoundSome(new RectangleF(0, 0, Width, Height), 8, first, last)) using (var b = new SolidBrush(Theme.Card)) g.FillPath(b, path);
-        if (!first) using (var p = new Pen(Theme.Border, 1)) g.DrawLine(p, 16, 0, Width - 16, 0);
-        float x = 16;
-        if (icon != null) { icon(g, new RectangleF(x, (Height - 18) / 2f, 18, 18), iconColor); x += 34; }
+        float k = Theme.K;
+        using (var path = Theme.RoundSome(new RectangleF(0, 0, Width, Height), 8 * k, first, last)) using (var b = new SolidBrush(Theme.Card)) g.FillPath(b, path);
+        if (!first) using (var p = new Pen(Theme.Border, 1)) g.DrawLine(p, 16 * k, 0, Width - 16 * k, 0);
+        float x = 16 * k;
+        if (icon != null) { icon(g, new RectangleF(x, (Height - 18 * k) / 2f, 18 * k, 18 * k), iconColor); x += 34 * k; }
         var f = Theme.UI(10f); var sf = Theme.UI(8.5f);
         using (var tb = new SolidBrush(Theme.Text)) using (var sb = new SolidBrush(Theme.Sub))
         {
             // Text stops short of the control on the right, ending in "…" if it doesn't fit.
-            float w = Math.Max(10, (right != null ? right.Left - 12 : Width - 16) - x);
+            float w = Math.Max(10, (right != null ? right.Left - 12 * k : Width - 16 * k) - x);
             if (string.IsNullOrEmpty(desc)) g.DrawString(title, f, tb, new RectangleF(x, (Height - f.GetHeight(g)) / 2, w, f.GetHeight(g) + 2), Clip);
-            else { g.DrawString(title, f, tb, new RectangleF(x, 10, w, 22), Clip); g.DrawString(desc, sf, sb, new RectangleF(x, 32, w, 18), Clip); }
+            else
+            {
+                // Title and description stacked and centred as a pair, each in a box as tall as its font needs.
+                float th = f.GetHeight(g), dh = sf.GetHeight(g), top = Math.Max(2 * k, (Height - th - dh) / 2f);
+                g.DrawString(title, f, tb, new RectangleF(x, top, w, th + 2), Clip);
+                g.DrawString(desc, sf, sb, new RectangleF(x, top + th, w, dh + 2), Clip);
+            }
         }
     }
 }
@@ -10813,7 +10896,7 @@ class Picker : Control
     {
         this.items = items; sel = Math.Max(0, Math.Min(items.Length - 1, selected));
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-        Size = new Size(width, 30); Cursor = Cursors.Hand; TabStop = true; BackColor = Theme.Card; Font = Theme.UI(9.5f); Theme.FollowParent(this);
+        Size = new Size(Theme.S(width), Theme.S(30)); Cursor = Cursors.Hand; TabStop = true; BackColor = Theme.Card; Font = Theme.UI(9.5f); Theme.FollowParent(this);
     }
     public int SelectedIndex
     {
@@ -10878,7 +10961,7 @@ class KButton : Control
     }
     protected override void OnTextChanged(EventArgs e)
     {
-        Size = new Size(Math.Max(76, TextRenderer.MeasureText(Text, Font).Width + 24), 30);
+        Size = new Size(Math.Max(Theme.S(76), TextRenderer.MeasureText(Text, Font).Width + Theme.S(24)), Theme.S(30));
         Invalidate(); base.OnTextChanged(e);
     }
     protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
@@ -10913,9 +10996,9 @@ class FieldBox : Panel
     {
         Box = box;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Size = new Size(width, 30); BackColor = Theme.Card; Margin = box.Margin; Theme.FollowParent(this);
+        Size = new Size(Theme.S(width), Theme.S(30)); BackColor = Theme.Card; Margin = box.Margin; Theme.FollowParent(this);
         box.BorderStyle = BorderStyle.None; box.BackColor = Theme.Field; box.ForeColor = Theme.Text;
-        box.SetBounds(9, (Height - box.PreferredHeight) / 2 + 1, width - 18, box.PreferredHeight);
+        box.SetBounds(Theme.S(9), (Height - box.PreferredHeight) / 2 + 1, Width - Theme.S(18), box.PreferredHeight);
         box.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         box.GotFocus += (s, e) => Invalidate();
         box.LostFocus += (s, e) => Invalidate();
@@ -10944,7 +11027,7 @@ class LookTile : Control
     {
         Name_ = theme; look = KinetikSuite.Look.Make(theme, accent);
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Size = new Size(108, 98); Cursor = Cursors.Hand; BackColor = Theme.Bg; Margin = new Padding(0, 0, 9, 8);
+        Size = new Size(Theme.S(108), Theme.S(98)); Cursor = Cursors.Hand; BackColor = Theme.Bg; Margin = new Padding(0, 0, Theme.S(9), Theme.S(8));
     }
     protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
@@ -10952,7 +11035,7 @@ class LookTile : Control
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(BackColor);
-        var outer = new RectangleF(1.5f, 1.5f, Width - 4, 70);
+        var outer = new RectangleF(1.5f, 1.5f, Width - 4, Theme.S(70f));
         // "Match Windows" shows its dark and light halves side by side.
         if (Name_ == KinetikSuite.Look.Auto)
         {
@@ -10963,24 +11046,25 @@ class LookTile : Control
             g.Restore(st);
         }
         else Mini(g, outer, look);
-        Theme.StrokeRound(g, outer, 8, Selected ? Theme.Accent : hot ? Theme.Sub : Theme.Border, Selected ? 2 : 1);
-        TextRenderer.DrawText(g, Name_, Theme.UI(9f, Selected ? FontStyle.Bold : FontStyle.Regular), new Rectangle(0, 76, Width, 20), Selected ? Theme.Text : Theme.Sub,
+        Theme.StrokeRound(g, outer, Theme.S(8f), Selected ? Theme.Accent : hot ? Theme.Sub : Theme.Border, Selected ? 2 : 1);
+        TextRenderer.DrawText(g, Name_, Theme.UI(9f, Selected ? FontStyle.Bold : FontStyle.Regular), new Rectangle(0, Theme.S(76), Width, Height - Theme.S(76)), Selected ? Theme.Text : Theme.Sub,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
     static void Mini(Graphics g, RectangleF r, KinetikSuite.Look l)
     {
-        Theme.FillRound(g, r, 8, l.Bg);
-        float x = r.X + 8, y = r.Y + 10;
+        float k = Theme.K;
+        Theme.FillRound(g, r, 8 * k, l.Bg);
+        float x = r.X + 8 * k, y = r.Y + 10 * k;
         // A sidebar with a selected item, and a card with two rows on the right.
-        for (int i = 0; i < 4; i++) Theme.FillRound(g, new RectangleF(x, y + i * 12, 22, 5), 2.5f, i == 1 ? l.Accent : Color.FromArgb(120, l.Sub));
-        using (var p = new Pen(l.Border, 1)) g.DrawLine(p, r.X + 36, r.Y + 6, r.X + 36, r.Bottom - 6);
-        var card = new RectangleF(r.X + 44, r.Y + 10, r.Width - 52, r.Height - 20);
-        Theme.FillRound(g, card, 5, l.Card);
-        Theme.FillRound(g, new RectangleF(card.X + 7, card.Y + 9, card.Width * 0.45f, 5), 2.5f, l.Text);
-        Theme.FillRound(g, new RectangleF(card.X + 7, card.Y + 20, card.Width * 0.3f, 4), 2, l.Sub);
-        Theme.FillRound(g, new RectangleF(card.Right - 24, card.Y + 9, 16, 9), 4.5f, l.Accent);
-        using (var p = new Pen(l.Border, 1)) g.DrawLine(p, card.X + 6, card.Y + card.Height / 2 + 4, card.Right - 6, card.Y + card.Height / 2 + 4);
-        Theme.FillRound(g, new RectangleF(card.X + 7, card.Bottom - 15, card.Width * 0.55f, 5), 2.5f, l.Text);
+        for (int i = 0; i < 4; i++) Theme.FillRound(g, new RectangleF(x, y + i * 12 * k, 22 * k, 5 * k), 2.5f * k, i == 1 ? l.Accent : Color.FromArgb(120, l.Sub));
+        using (var p = new Pen(l.Border, 1)) g.DrawLine(p, r.X + 36 * k, r.Y + 6 * k, r.X + 36 * k, r.Bottom - 6 * k);
+        var card = new RectangleF(r.X + 44 * k, r.Y + 10 * k, r.Width - 52 * k, r.Height - 20 * k);
+        Theme.FillRound(g, card, 5 * k, l.Card);
+        Theme.FillRound(g, new RectangleF(card.X + 7 * k, card.Y + 9 * k, card.Width * 0.45f, 5 * k), 2.5f * k, l.Text);
+        Theme.FillRound(g, new RectangleF(card.X + 7 * k, card.Y + 20 * k, card.Width * 0.3f, 4 * k), 2 * k, l.Sub);
+        Theme.FillRound(g, new RectangleF(card.Right - 24 * k, card.Y + 9 * k, 16 * k, 9 * k), 4.5f * k, l.Accent);
+        using (var p = new Pen(l.Border, 1)) g.DrawLine(p, card.X + 6 * k, card.Y + card.Height / 2 + 4 * k, card.Right - 6 * k, card.Y + card.Height / 2 + 4 * k);
+        Theme.FillRound(g, new RectangleF(card.X + 7 * k, card.Bottom - 15 * k, card.Width * 0.55f, 5 * k), 2.5f * k, l.Text);
     }
 }
 
@@ -10992,14 +11076,16 @@ class AccentPicker : Control
     public string Selected;
     public event EventHandler Changed;
     readonly ToolTip tip = new ToolTip();
-    const int D = 26, Gap = 12;
+    static int D { get { return Theme.S(26); } }
+    static int Gap { get { return Theme.S(12); } }
+    static int Off { get { return Theme.S(4); } }
     public AccentPicker(string selected, bool light)
     {
         Selected = selected; this.light = light;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-        Size = new Size(KinetikSuite.Look.Accents.Length * (D + Gap), D + 8); Cursor = Cursors.Hand; BackColor = Theme.Card; Theme.FollowParent(this);
+        Size = new Size(KinetikSuite.Look.Accents.Length * (D + Gap), D + 2 * Off); Cursor = Cursors.Hand; BackColor = Theme.Card; Theme.FollowParent(this);
     }
-    int At(Point p) { int i = (p.X - 4) / (D + Gap); return i >= 0 && i < KinetikSuite.Look.Accents.Length && (p.X - 4) % (D + Gap) < D ? i : -1; }
+    int At(Point p) { int i = (p.X - Off) / (D + Gap); return i >= 0 && i < KinetikSuite.Look.Accents.Length && (p.X - Off) % (D + Gap) < D ? i : -1; }
     protected override void OnMouseMove(MouseEventArgs e)
     {
         int i = At(e.Location);
@@ -11021,10 +11107,10 @@ class AccentPicker : Control
         for (int i = 0; i < KinetikSuite.Look.Accents.Length; i++)
         {
             var name = KinetikSuite.Look.Accents[i];
-            var r = new RectangleF(4 + i * (D + Gap), 4, D, D);
-            using (var b = new SolidBrush(KinetikSuite.Look.AccentColour(name, light))) g.FillEllipse(b, r.X + 3, r.Y + 3, D - 6, D - 6);
+            var r = new RectangleF(Off + i * (D + Gap), Off, D, D);
+            using (var b = new SolidBrush(KinetikSuite.Look.AccentColour(name, light))) g.FillEllipse(b, r.X + Off * 3 / 4f, r.Y + Off * 3 / 4f, D - Off * 3 / 2f, D - Off * 3 / 2f);
             if (name == KinetikSuite.Look.WindowsAccent) // a little four-pane window on the Windows accent
-                using (var p = new Pen(Theme.Card, 1.4f)) { g.DrawLine(p, r.X + D / 2f, r.Y + 8, r.X + D / 2f, r.Bottom - 8); g.DrawLine(p, r.X + 8, r.Y + D / 2f, r.Right - 8, r.Y + D / 2f); }
+                using (var p = new Pen(Theme.Card, 1.4f)) { float q = Theme.S(8f); g.DrawLine(p, r.X + D / 2f, r.Y + q, r.X + D / 2f, r.Bottom - q); g.DrawLine(p, r.X + q, r.Y + D / 2f, r.Right - q, r.Y + D / 2f); }
             if (name == Selected || i == hot)
                 using (var p = new Pen(name == Selected ? Theme.Text : Theme.Sub, 2)) g.DrawEllipse(p, r.X, r.Y, D, D);
         }
@@ -11050,7 +11136,11 @@ class Feed : Control
     readonly List<Line> lines = new List<Line>();
     Line hot;
     int shown = Page;
-    const int Page = 120, TimeX = 26, IconX = 100, TextX = 126;
+    const int Page = 120;
+    static int TimeX { get { return Theme.S(26); } }
+    static int IconX { get { return Theme.S(100); } }
+    static int TextX { get { return Theme.S(126); } }
+    static int S(int v) { return Theme.S(v); }
     const TextFormatFlags One = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
     const TextFormatFlags Wrap = TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
     const TextFormatFlags Measure = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix; // measuring with EndEllipsis and no width gives just the "…"
@@ -11059,23 +11149,23 @@ class Feed : Control
     public Feed(int width)
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Width = width; BackColor = Theme.Bg; Margin = new Padding(0, 4, 0, 12);
+        Width = width; BackColor = Theme.Bg; Margin = new Padding(0, S(4), 0, S(12));
         Relayout();
     }
 
     public void SetItems(IEnumerable<FeedItem> list) { items = list.ToList(); shown = Page; Relayout(); }
 
-    int DetailWidth { get { return Width - TextX - 24; } }
+    int DetailWidth { get { return Width - TextX - S(24); } }
 
     int RowHeight(FeedItem it)
     {
-        int h = it.Sub != "" ? 46 : 30;
+        int h = S(it.Sub != "" ? 46 : 30);
         if (it.Open && it.Details != null)
         {
-            h += 4;
+            h += S(4);
             for (int i = 0; i + 1 < it.Details.Length; i += 2)
-                h += 20 + TextRenderer.MeasureText(it.Details[i + 1], Theme.UI(9.5f), new Size(DetailWidth, 0), Wrap).Height + 8;
-            h += 6;
+                h += S(20) + TextRenderer.MeasureText(it.Details[i + 1], Theme.UI(9.5f), new Size(DetailWidth, 0), Wrap).Height + S(8);
+            h += S(6);
         }
         return h;
     }
@@ -11088,14 +11178,14 @@ class Feed : Control
         for (int i = 0; i < n; i++)
         {
             var it = items[i]; var d = it.When.Date;
-            if (d.Year != month.Year || d.Month != month.Month) { month = d; if (y > 0) y += 8; lines.Add(new Line { Kind = 0, Y = y, H = 26, Day = d }); y += 26; day = DateTime.MinValue; }
-            if (d != day) { day = d; if (lines.Count > 1 && lines[lines.Count - 1].Kind != 0) y += 6; lines.Add(new Line { Kind = 1, Y = y, H = 30, Day = d }); y += 30; }
+            if (d.Year != month.Year || d.Month != month.Month) { month = d; if (y > 0) y += S(8); lines.Add(new Line { Kind = 0, Y = y, H = S(26), Day = d }); y += S(26); day = DateTime.MinValue; }
+            if (d != day) { day = d; if (lines.Count > 1 && lines[lines.Count - 1].Kind != 0) y += S(6); lines.Add(new Line { Kind = 1, Y = y, H = S(30), Day = d }); y += S(30); }
             int h = RowHeight(it);
             lines.Add(new Line { Kind = 2, Y = y, H = h, Item = it }); y += h;
         }
-        if (items.Count > n) { y += 6; lines.Add(new Line { Kind = 3, Y = y, H = 34 }); y += 34; }
-        if (items.Count == 0) y = 56;
-        Height = y + 8;
+        if (items.Count > n) { y += S(6); lines.Add(new Line { Kind = 3, Y = y, H = S(34) }); y += S(34); }
+        if (items.Count == 0) y = S(56);
+        Height = y + S(8);
         Invalidate();
     }
 
@@ -11111,35 +11201,35 @@ class Feed : Control
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Theme.Bg);
-        if (items.Count == 0) { TextRenderer.DrawText(g, Empty, Theme.UI(10f), new Rectangle(4, 12, Width - 8, 30), Theme.Sub, One); return; }
+        if (items.Count == 0) { TextRenderer.DrawText(g, Empty, Theme.UI(10f), new Rectangle(S(4), S(12), Width - S(8), S(30)), Theme.Sub, One); return; }
         var days = lines.Where(l => l.Kind == 1).ToList();
         // The line joining the days runs through every dot, so it's drawn first.
-        if (days.Count > 1) using (var p = new Pen(Theme.Border, 2f)) g.DrawLine(p, 7, days[0].Y + 15, 7, days[days.Count - 1].Y + 15);
+        if (days.Count > 1) using (var p = new Pen(Theme.Border, 2f)) g.DrawLine(p, S(7), days[0].Y + S(15), S(7), days[days.Count - 1].Y + S(15));
         foreach (var l in lines)
         {
             if (l.Y > e.ClipRectangle.Bottom || l.Y + l.H < e.ClipRectangle.Top) continue;
             if (l.Kind == 0)
-                TextRenderer.DrawText(g, l.Day.ToString("MMMM yyyy").ToUpperInvariant(), Theme.UI(8f, FontStyle.Bold), new Rectangle(TimeX, l.Y + 8, Width - TimeX, 16), Theme.Sub, One);
+                TextRenderer.DrawText(g, l.Day.ToString("MMMM yyyy").ToUpperInvariant(), Theme.UI(8f, FontStyle.Bold), new Rectangle(TimeX, l.Y + S(8), Width - TimeX, S(16)), Theme.Sub, One);
             else if (l.Kind == 1)
             {
                 bool problem = items.Any(it => it.Problem && it.When.Date == l.Day);
                 var dot = problem ? Theme.WarnText : Theme.Accent;
-                using (var b = new SolidBrush(Theme.Bg)) g.FillEllipse(b, 1, l.Y + 9, 12, 12);
-                using (var b = new SolidBrush(dot)) g.FillEllipse(b, 2, l.Y + 10, 10, 10);
+                using (var b = new SolidBrush(Theme.Bg)) g.FillEllipse(b, S(1), l.Y + S(9), S(12), S(12));
+                using (var b = new SolidBrush(dot)) g.FillEllipse(b, S(2), l.Y + S(10), S(10), S(10));
                 var title = DayTitle(l.Day);
                 var f = Theme.UI(10.5f, FontStyle.Bold);
-                TextRenderer.DrawText(g, title, f, new Point(TimeX, l.Y + 6), Theme.Text, One);
+                TextRenderer.DrawText(g, title, f, new Point(TimeX, l.Y + S(6)), Theme.Text, One);
                 if (l.Day >= DateTime.Today.AddDays(-1))
                 {
                     int w = TextRenderer.MeasureText(g, title, f, Size.Empty, Measure).Width;
-                    TextRenderer.DrawText(g, l.Day.ToString("dddd, d MMMM"), Theme.UI(8.5f), new Point(TimeX + w + 10, l.Y + 9), Theme.Sub, One);
+                    TextRenderer.DrawText(g, l.Day.ToString("dddd, d MMMM"), Theme.UI(8.5f), new Point(TimeX + w + S(10), l.Y + S(9)), Theme.Sub, One);
                 }
             }
             else if (l.Kind == 2) DrawRow(g, l);
             else
             {
-                var r = new Rectangle(TimeX, l.Y, Width - TimeX - 4, l.H - 4);
-                Theme.FillRound(g, r, 6, l == hot ? Theme.CardHover : Theme.Card);
+                var r = new Rectangle(TimeX, l.Y, Width - TimeX - S(4), l.H - S(4));
+                Theme.FillRound(g, r, Theme.S(6f), l == hot ? Theme.CardHover : Theme.Card);
                 TextRenderer.DrawText(g, "Show older (" + (items.Count - shown) + " more)", Theme.UI(9.5f), r, Theme.Accent, One | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
@@ -11149,26 +11239,26 @@ class Feed : Control
     {
         var it = l.Item;
         bool opens = it.Details != null;
-        if (it.Open || (opens && l == hot)) Theme.FillRound(g, new RectangleF(TimeX - 8, l.Y, Width - TimeX + 6, l.H - 2), 6, it.Open ? Theme.Card : Color.FromArgb(120, Theme.Card));
+        if (it.Open || (opens && l == hot)) Theme.FillRound(g, new RectangleF(TimeX - S(8), l.Y, Width - TimeX + S(6), l.H - S(2)), Theme.S(6f), it.Open ? Theme.Card : Color.FromArgb(120, Theme.Card));
         var f = Theme.UI(9.5f); var sf = Theme.UI(8.5f);
-        if (!it.DateOnly) TextRenderer.DrawText(g, (it.Approx ? "~" : "") + it.When.ToString("t"), sf, new Rectangle(TimeX, l.Y + 8, IconX - TimeX - 4, 16), Theme.Sub, One);
-        if (it.Icon != null) it.Icon(g, new RectangleF(IconX, l.Y + 7, 16, 16), it.IconColor);
-        int right = Width - (opens ? 34 : 8);
+        if (!it.DateOnly) TextRenderer.DrawText(g, (it.Approx ? "~" : "") + it.When.ToString("t"), sf, new Rectangle(TimeX, l.Y + S(8), IconX - TimeX - S(4), S(16)), Theme.Sub, One);
+        if (it.Icon != null) it.Icon(g, new RectangleF(IconX, l.Y + S(7), S(16), S(16)), it.IconColor);
+        int right = Width - S(opens ? 34 : 8);
         int tw = Math.Min(right - TextX, TextRenderer.MeasureText(g, it.Title, f, Size.Empty, Measure).Width + 1);
-        TextRenderer.DrawText(g, it.Title, f, new Rectangle(TextX, l.Y + 6, tw, 20), Theme.Text, One);
-        if (it.Tag != "" && TextX + tw + 10 < right - 20)
-            TextRenderer.DrawText(g, it.Tag, sf, new Rectangle(TextX + tw + 10, l.Y + 8, right - TextX - tw - 10, 18), Theme.Sub, One);
-        if (it.Sub != "") TextRenderer.DrawText(g, it.Sub, sf, new Rectangle(TextX, l.Y + 26, right - TextX, 16), Theme.Sub, One);
-        if (opens) Theme.Chevron(g, new RectangleF(Width - 30, l.Y + 5, 20, 20), it.Open, l == hot ? Theme.Text : Theme.Sub);
+        TextRenderer.DrawText(g, it.Title, f, new Rectangle(TextX, l.Y + S(6), tw, S(20)), Theme.Text, One);
+        if (it.Tag != "" && TextX + tw + S(10) < right - S(20))
+            TextRenderer.DrawText(g, it.Tag, sf, new Rectangle(TextX + tw + S(10), l.Y + S(8), right - TextX - tw - S(10), S(18)), Theme.Sub, One);
+        if (it.Sub != "") TextRenderer.DrawText(g, it.Sub, sf, new Rectangle(TextX, l.Y + S(26), right - TextX, S(16)), Theme.Sub, One);
+        if (opens) Theme.Chevron(g, new RectangleF(Width - S(30), l.Y + S(5), S(20), S(20)), it.Open, l == hot ? Theme.Text : Theme.Sub);
         if (!it.Open || !opens) return;
-        int y = l.Y + (it.Sub != "" ? 46 : 30) + 4;
+        int y = l.Y + S(it.Sub != "" ? 46 : 30) + S(4);
         for (int i = 0; i + 1 < it.Details.Length; i += 2)
         {
             TextRenderer.DrawText(g, it.Details[i], Theme.UI(8.5f, FontStyle.Bold), new Point(TextX, y), Theme.Sub, One);
-            y += 20;
+            y += S(20);
             var size = TextRenderer.MeasureText(it.Details[i + 1], f, new Size(DetailWidth, 0), Wrap);
             TextRenderer.DrawText(g, it.Details[i + 1], f, new Rectangle(TextX, y, DetailWidth, size.Height), Theme.Text, Wrap);
-            y += size.Height + 8;
+            y += size.Height + S(8);
         }
     }
 
@@ -11196,30 +11286,30 @@ class Feed : Control
 class FactsCard : Control
 {
     readonly List<string[]> facts;
-    const int RowH = 42;
+    static int RowH { get { return Theme.S(42); } }
     public FactsCard(List<string[]> facts, int width)
     {
         this.facts = facts;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Size = new Size(width, 12 + (facts.Count + 1) / 2 * RowH + 8);
-        Margin = new Padding(0, 0, 0, 4);
+        Size = new Size(width, Theme.S(12) + (facts.Count + 1) / 2 * RowH + Theme.S(8));
+        Margin = new Padding(0, 0, 0, Theme.S(4));
         BackColor = Theme.Bg;
     }
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Theme.Bg);
-        Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), 8, Theme.Card);
-        int colW = (Width - 48) / 2;
+        Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(8f), Theme.Card);
+        int colW = (Width - Theme.S(48)) / 2;
         const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
         for (int i = 0; i < facts.Count; i++)
         {
-            int x = 16 + (i % 2) * (colW + 16), y = 12 + i / 2 * RowH;
+            int x = Theme.S(16) + (i % 2) * (colW + Theme.S(16)), y = Theme.S(12) + i / 2 * RowH;
             var f = facts[i];
-            TextRenderer.DrawText(g, f[0], Theme.UI(9f), new Rectangle(x, y + 3, colW / 2, 18), Theme.Sub, one);
-            TextRenderer.DrawText(g, f[1], Theme.UI(9.5f, FontStyle.Bold), new Rectangle(x + colW / 3, y + 2, colW - colW / 3, 18), Theme.Text, one | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, f[0], Theme.UI(9f), new Rectangle(x, y + Theme.S(3), colW / 2, Theme.S(18)), Theme.Sub, one);
+            TextRenderer.DrawText(g, f[1], Theme.UI(9.5f, FontStyle.Bold), new Rectangle(x + colW / 3, y + Theme.S(2), colW - colW / 3, Theme.S(18)), Theme.Text, one | TextFormatFlags.Right);
             if (f.Length > 2 && !string.IsNullOrEmpty(f[2]))
-                TextRenderer.DrawText(g, f[2], Theme.UI(8f), new Rectangle(x, y + 21, colW, 16), Theme.Sub, one | TextFormatFlags.Right);
+                TextRenderer.DrawText(g, f[2], Theme.UI(8f), new Rectangle(x, y + Theme.S(21), colW, Theme.S(16)), Theme.Sub, one | TextFormatFlags.Right);
         }
     }
 }
@@ -11231,17 +11321,20 @@ class BarChart : Control
     readonly string[] labels;  // under the bars; "" for none
     readonly string[] tips;    // what a bar is, e.g. "3 PM" or "Monday 12 Oct"
     int hot = -1;
-    const int Pad = 16, Axis = 22, TopPad = 26;
+    static int Pad { get { return Theme.S(16); } }
+    static int Axis { get { return Theme.S(22); } }
+    static int TopPad { get { return Theme.S(26); } }
+    static int Lead { get { return Theme.S(34); } } // room for the scale labels
     public BarChart(double[] values, string[] labels, string[] tips, int width)
     {
         this.values = values; this.labels = labels; this.tips = tips;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Size = new Size(width, 190); BackColor = Theme.Bg; Margin = new Padding(0, 0, 0, 6);
+        Size = new Size(width, Theme.S(190)); BackColor = Theme.Bg; Margin = new Padding(0, 0, 0, Theme.S(6));
     }
-    float Slot { get { return (Width - Pad * 2 - 34) / (float)values.Length; } }
+    float Slot { get { return (Width - Pad * 2 - Lead) / (float)values.Length; } }
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        int i = (int)((e.X - Pad - 34) / Slot);
+        int i = (int)((e.X - Pad - Lead) / Slot);
         if (i < 0 || i >= values.Length) i = -1;
         if (i != hot) { hot = i; Invalidate(); }
     }
@@ -11250,12 +11343,12 @@ class BarChart : Control
     {
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Theme.Bg);
-        Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), 8, Theme.Card);
+        Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(8f), Theme.Card);
         double max = Math.Max(1, values.Max());
         // A round top for the scale: 15, 30 or 60 minutes for hours; whole hours for days.
         double step = max <= 15 ? 5 : max <= 30 ? 10 : max <= 60 ? 20 : max <= 180 ? 60 : max <= 480 ? 120 : 240;
         double top = Math.Ceiling(max / step) * step;
-        float x0 = Pad + 34, y0 = Height - Axis, h = y0 - TopPad;
+        float x0 = Pad + Lead, y0 = Height - Axis, h = y0 - TopPad;
         var small = Theme.UI(7.5f);
         const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
         using (var pen = new Pen(Theme.Border, 1) { DashStyle = DashStyle.Dot })
@@ -11263,25 +11356,25 @@ class BarChart : Control
             {
                 float y = y0 - (float)(v / top) * h;
                 if (v > 0) g.DrawLine(pen, x0, y, Width - Pad, y);
-                TextRenderer.DrawText(g, v >= 60 ? (v / 60) + "h" : v + "m", small, new Rectangle(Pad - 4, (int)y - 7, 34, 14), Theme.Sub, one | TextFormatFlags.Right);
+                TextRenderer.DrawText(g, v >= 60 ? (v / 60) + "h" : v + "m", small, new Rectangle(Pad - Theme.S(4), (int)y - Theme.S(7), Lead, Theme.S(14)), Theme.Sub, one | TextFormatFlags.Right);
             }
-        float slot = Slot, bw = Math.Max(3, Math.Min(22, slot * 0.62f));
+        float slot = Slot, bw = Math.Max(Theme.S(3f), Math.Min(Theme.S(22f), slot * 0.62f));
         for (int i = 0; i < values.Length; i++)
         {
             float x = x0 + i * slot + (slot - bw) / 2, bh = (float)(values[i] / top) * h;
-            if (bh > 0.5f) Theme.FillRound(g, new RectangleF(x, y0 - bh, bw, bh), Math.Min(3, bw / 2), i == hot ? KinetikSuite.Look.Mix(Theme.Accent, Theme.Text, 0.25f) : Theme.Accent);
-            else Theme.FillRound(g, new RectangleF(x, y0 - 2, bw, 2), 1, Theme.Border);
-            if (labels[i] != "") TextRenderer.DrawText(g, labels[i], small, new Rectangle((int)(x0 + i * slot - 20 + slot / 2), (int)y0 + 5, 40, 14), Theme.Sub, one | TextFormatFlags.HorizontalCenter);
+            if (bh > 0.5f) Theme.FillRound(g, new RectangleF(x, y0 - bh, bw, bh), Math.Min(Theme.S(3f), bw / 2), i == hot ? KinetikSuite.Look.Mix(Theme.Accent, Theme.Text, 0.25f) : Theme.Accent);
+            else Theme.FillRound(g, new RectangleF(x, y0 - Theme.S(2f), bw, Theme.S(2f)), 1, Theme.Border);
+            if (labels[i] != "") TextRenderer.DrawText(g, labels[i], small, new Rectangle((int)(x0 + i * slot - Theme.S(20) + slot / 2), (int)y0 + Theme.S(5), Theme.S(40), Theme.S(14)), Theme.Sub, one | TextFormatFlags.HorizontalCenter);
         }
         if (hot >= 0)
         {
             var text = tips[hot] + "  ·  " + ScreenTime.Duration(values[hot] * 60);
             var f = Theme.UI(8.5f, FontStyle.Bold);
             var size = TextRenderer.MeasureText(g, text, f, Size.Empty, one);
-            float cx = x0 + hot * slot + slot / 2, bx = Math.Max(4, Math.Min(Width - size.Width - 20, cx - size.Width / 2f - 8));
-            var r = new RectangleF(bx, 4, size.Width + 16, 20);
+            float cx = x0 + hot * slot + slot / 2, bx = Math.Max(Theme.S(4), Math.Min(Width - size.Width - Theme.S(20), cx - size.Width / 2f - Theme.S(8)));
+            var r = new RectangleF(bx, Theme.S(4), size.Width + Theme.S(16), Theme.S(20));
             Theme.FillRound(g, r, 5, Theme.CardHover);
-            TextRenderer.DrawText(g, text, f, new Point((int)r.X + 8, (int)r.Y + 3), Theme.Text, one);
+            TextRenderer.DrawText(g, text, f, new Point((int)r.X + Theme.S(8), (int)r.Y + Theme.S(3)), Theme.Text, one);
         }
     }
 }
@@ -11292,12 +11385,12 @@ class UsageList : Control
     public class Item { public string Name = "", Value = "", Detail = "", Path = ""; public double Frac; }
     readonly List<Item> items;
     static readonly Dictionary<string, Bitmap> icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-    const int RowH = 54;
+    static int RowH { get { return Theme.S(54); } }
     public UsageList(List<Item> items, int width)
     {
         this.items = items;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        Size = new Size(width, Math.Max(1, items.Count) * RowH); BackColor = Theme.Bg; Margin = new Padding(0, 0, 0, 6);
+        Size = new Size(width, Math.Max(1, items.Count) * RowH); BackColor = Theme.Bg; Margin = new Padding(0, 0, 0, Theme.S(6));
     }
 
     static Bitmap IconFor(string path)
@@ -11313,8 +11406,8 @@ class UsageList : Control
                     using (var ic = Icon.ExtractAssociatedIcon(path))
                     using (var big = ic.ToBitmap())
                     {
-                        b = new Bitmap(22, 22);
-                        using (var g = Graphics.FromImage(b)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(big, 0, 0, 22, 22); }
+                        b = new Bitmap(Theme.S(22), Theme.S(22));
+                        using (var g = Graphics.FromImage(b)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(big, 0, 0, Theme.S(22), Theme.S(22)); }
                     }
             }
             catch { b = null; }
@@ -11330,26 +11423,26 @@ class UsageList : Control
         const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
         if (items.Count == 0)
         {
-            Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), 8, Theme.Card);
-            TextRenderer.DrawText(g, "Nothing recorded yet.", Theme.UI(9.5f), new Rectangle(16, 0, Width - 32, Height), Theme.Sub, one | TextFormatFlags.VerticalCenter);
+            Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(8f), Theme.Card);
+            TextRenderer.DrawText(g, "Nothing recorded yet.", Theme.UI(9.5f), new Rectangle(Theme.S(16), 0, Width - Theme.S(32), Height), Theme.Sub, one | TextFormatFlags.VerticalCenter);
             return;
         }
-        using (var path = Icons.Round(new RectangleF(0, 0, Width - 1, Height - 1), 8)) using (var b = new SolidBrush(Theme.Card)) g.FillPath(b, path);
+        using (var path = Icons.Round(new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(8f))) using (var b = new SolidBrush(Theme.Card)) g.FillPath(b, path);
         for (int i = 0; i < items.Count; i++)
         {
             var it = items[i]; int y = i * RowH;
             if (y > e.ClipRectangle.Bottom || y + RowH < e.ClipRectangle.Top) continue;
-            if (i > 0) using (var p = new Pen(Theme.Border, 1)) g.DrawLine(p, 16, y, Width - 16, y);
+            if (i > 0) using (var p = new Pen(Theme.Border, 1)) g.DrawLine(p, Theme.S(16), y, Width - Theme.S(16), y);
             var icon = IconFor(it.Path);
-            if (icon != null) g.DrawImage(icon, 16, y + 16, 22, 22);
-            else Theme.FillRound(g, new RectangleF(16, y + 16, 22, 22), 6, Theme.CardHover);
-            int valueW = 74, x = 52, barW = 120;
-            TextRenderer.DrawText(g, it.Name, Theme.UI(9.75f), new Rectangle(x, y + 9, Width - x - valueW - barW - 32, 20), Theme.Text, one);
-            TextRenderer.DrawText(g, it.Detail, Theme.UI(8f), new Rectangle(x, y + 30, Width - x - valueW - 24, 16), Theme.Sub, one);
-            var bar = new RectangleF(Width - valueW - barW - 16, y + 15, barW, 6);
-            Theme.FillRound(g, bar, 3, Theme.CardHover);
-            if (it.Frac > 0) Theme.FillRound(g, new RectangleF(bar.X, bar.Y, Math.Max(6, bar.Width * (float)Math.Min(1, it.Frac)), bar.Height), 3, Theme.Accent);
-            TextRenderer.DrawText(g, it.Value, Theme.UI(9.5f, FontStyle.Bold), new Rectangle(Width - valueW - 12, y + 9, valueW, 20), Theme.Text, one | TextFormatFlags.Right);
+            if (icon != null) g.DrawImage(icon, Theme.S(16), y + (RowH - Theme.S(22)) / 2, Theme.S(22), Theme.S(22));
+            else Theme.FillRound(g, new RectangleF(Theme.S(16), y + (RowH - Theme.S(22)) / 2, Theme.S(22), Theme.S(22)), Theme.S(6f), Theme.CardHover);
+            int valueW = Theme.S(74), x = Theme.S(52), barW = Theme.S(120);
+            TextRenderer.DrawText(g, it.Name, Theme.UI(9.75f), new Rectangle(x, y + Theme.S(9), Width - x - valueW - barW - Theme.S(32), Theme.S(22)), Theme.Text, one);
+            TextRenderer.DrawText(g, it.Detail, Theme.UI(8f), new Rectangle(x, y + Theme.S(31), Width - x - valueW - Theme.S(24), Theme.S(18)), Theme.Sub, one);
+            var bar = new RectangleF(Width - valueW - barW - Theme.S(16), y + Theme.S(15), barW, Theme.S(6));
+            Theme.FillRound(g, bar, Theme.S(3f), Theme.CardHover);
+            if (it.Frac > 0) Theme.FillRound(g, new RectangleF(bar.X, bar.Y, Math.Max(Theme.S(6f), bar.Width * (float)Math.Min(1, it.Frac)), bar.Height), Theme.S(3f), Theme.Accent);
+            TextRenderer.DrawText(g, it.Value, Theme.UI(9.5f, FontStyle.Bold), new Rectangle(Width - valueW - Theme.S(12), y + Theme.S(9), valueW, Theme.S(22)), Theme.Text, one | TextFormatFlags.Right);
         }
     }
 }
@@ -11365,7 +11458,10 @@ class NoJumpFlow : FlowLayoutPanel
 // Keyboard: ↑/↓ select, Alt+↑/↓ (or Ctrl) move, Space toggles, Delete removes a divider.
 class ReorderList : Control
 {
-    const int RowH = 48, Gap = 4, Step = RowH + Gap;
+    static int RowH { get { return Theme.S(48); } }
+    static int Gap { get { return Theme.S(4); } }
+    static int Step { get { return RowH + Gap; } }
+    static int S(int v) { return Theme.S(v); }
     readonly Settings c;
     readonly List<string> items;
     readonly Dictionary<string, float> pos = new Dictionary<string, float>(); // animated top of each row
@@ -11415,12 +11511,12 @@ class ReorderList : Control
         return k * Step;
     }
 
-    Rectangle IconRect(float y) { return new Rectangle(30, (int)y + 10, 28, 28); }
-    Rectangle DownRect(float y) { return new Rectangle(Width - 12 - 28, (int)y + 10, 28, 28); }
-    Rectangle UpRect(float y) { return new Rectangle(Width - 12 - 58, (int)y + 10, 28, 28); }
+    Rectangle IconRect(float y) { return new Rectangle(S(30), (int)y + (RowH - S(28)) / 2, S(28), S(28)); }
+    Rectangle DownRect(float y) { return new Rectangle(Width - S(12 + 28), (int)y + (RowH - S(28)) / 2, S(28), S(28)); }
+    Rectangle UpRect(float y) { return new Rectangle(Width - S(12 + 58), (int)y + (RowH - S(28)) / 2, S(28), S(28)); }
     Rectangle SwitchRect(float y, bool divider)
     {
-        return divider ? new Rectangle(Width - 12 - 58 - 14 - 28, (int)y + 10, 28, 28) : new Rectangle(Width - 12 - 58 - 14 - 44, (int)y + 13, 44, 22);
+        return divider ? new Rectangle(Width - S(12 + 58 + 14 + 28), (int)y + (RowH - S(28)) / 2, S(28), S(28)) : new Rectangle(Width - S(12 + 58 + 14 + 44), (int)y + (RowH - S(22)) / 2, S(44), S(22));
     }
 
     int IndexAt(int y)
@@ -11468,7 +11564,7 @@ class ReorderList : Control
         var p = Parent as ScrollableControl;
         if (p == null) return;
         var pt = p.PointToClient(MousePosition);
-        int dy = pt.Y < 40 ? -14 : pt.Y > p.ClientSize.Height - 40 ? 14 : 0;
+        int dy = pt.Y < S(40) ? -S(14) : pt.Y > p.ClientSize.Height - S(40) ? S(14) : 0;
         if (dy == 0) return;
         int before = -p.AutoScrollPosition.Y;
         p.AutoScrollPosition = new Point(0, Math.Max(0, before + dy));
@@ -11480,8 +11576,8 @@ class ReorderList : Control
         var p = Parent as ScrollableControl;
         if (p == null || i < 0) return;
         int top = Top + i * Step, bottom = top + RowH, scroll = -p.AutoScrollPosition.Y;
-        if (top < 0) p.AutoScrollPosition = new Point(0, Math.Max(0, scroll + top - 8));
-        else if (bottom > p.ClientSize.Height) p.AutoScrollPosition = new Point(0, scroll + bottom - p.ClientSize.Height + 8);
+        if (top < 0) p.AutoScrollPosition = new Point(0, Math.Max(0, scroll + top - S(8)));
+        else if (bottom > p.ClientSize.Height) p.AutoScrollPosition = new Point(0, scroll + bottom - p.ClientSize.Height + S(8));
     }
 
     // ---- actions
@@ -11545,7 +11641,7 @@ class ReorderList : Control
     protected override void OnMouseMove(MouseEventArgs e)
     {
         if (drag >= 0) { UpdateDrag(e.Y); return; }
-        if (press >= 0 && pressPart == "body" && e.Button == MouseButtons.Left && (Math.Abs(e.Y - pressAt.Y) > 4 || Math.Abs(e.X - pressAt.X) > 4))
+        if (press >= 0 && pressPart == "body" && e.Button == MouseButtons.Left && (Math.Abs(e.Y - pressAt.Y) > S(4) || Math.Abs(e.X - pressAt.X) > S(4)))
         {
             drag = press; target = press;
             grabDy = pressAt.Y - pos[items[drag]];
@@ -11624,7 +11720,7 @@ class ReorderList : Control
         g.Clear(Theme.Bg);
         if (drag >= 0)
             using (var p = new Pen(Color.FromArgb(150, Theme.Accent), 1.5f) { DashStyle = DashStyle.Dash })
-            using (var path = Icons.Round(new RectangleF(1, target * Step + 1, Width - 3, RowH - 2), 8))
+            using (var path = Icons.Round(new RectangleF(1, target * Step + 1, Width - 3, RowH - 2), Theme.S(8f)))
                 g.DrawPath(p, path);
         for (int i = 0; i < items.Count; i++) if (i != drag) DrawRow(g, i);
         if (drag >= 0) DrawRow(g, drag);
@@ -11637,19 +11733,19 @@ class ReorderList : Control
         bool divider = Settings.IsDivider(id), on = isOn(id), lifted = i == drag, hot = i == hover && drag < 0;
         float y = pos[id];
         var r = new RectangleF(0, y, Width - 1, RowH);
-        if (lifted) Theme.FillRound(g, new RectangleF(3, y + 4, Width - 4, RowH), 8, Color.FromArgb(120, 0, 0, 0));
-        Theme.FillRound(g, r, 8, lifted ? Theme.CardHover : hot ? KinetikSuite.Look.Mix(Theme.Card, Theme.CardHover, 0.5f) : Theme.Card);
-        if (lifted || (Focused && i == selected)) Theme.StrokeRound(g, r, 8, Theme.Accent, 1.5f);
+        if (lifted) Theme.FillRound(g, new RectangleF(S(3), y + S(4), Width - S(4), RowH), Theme.S(8f), Color.FromArgb(120, 0, 0, 0));
+        Theme.FillRound(g, r, Theme.S(8f), lifted ? Theme.CardHover : hot ? KinetikSuite.Look.Mix(Theme.Card, Theme.CardHover, 0.5f) : Theme.Card);
+        if (lifted || (Focused && i == selected)) Theme.StrokeRound(g, r, Theme.S(8f), Theme.Accent, 1.5f);
 
-        Icons.Grip(g, new RectangleF(8, y + (RowH - 16) / 2f, 16, 16), Theme.Sub);
+        Icons.Grip(g, new RectangleF(S(8), y + (RowH - S(16)) / 2f, S(16), S(16)), Theme.Sub);
 
         // Icon (click to change it)
         var ir = IconRect(y);
         bool iconHot = hot && hoverPart == "icon";
-        if (iconHot) Theme.FillRound(g, ir, 6, Theme.Border);
-        else if (!divider) Theme.StrokeRound(g, ir, 6, Color.FromArgb(70, Theme.Border), 1f);
+        if (iconHot) Theme.FillRound(g, ir, Theme.S(6f), Theme.Border);
+        else if (!divider) Theme.StrokeRound(g, ir, Theme.S(6f), Color.FromArgb(70, Theme.Border), 1f);
         var icol = on ? info.Color : Color.FromArgb(90, info.Color);
-        var inner = new RectangleF(ir.X + 5, ir.Y + 5, 18, 18);
+        var inner = new RectangleF(ir.X + (ir.Width - S(18)) / 2f, ir.Y + (ir.Height - S(18)) / 2f, S(18), S(18));
         if (info.TextLabel)
         {
             var f = Theme.UI(7f, FontStyle.Bold);
@@ -11657,7 +11753,7 @@ class ReorderList : Control
             using (var b = new SolidBrush(icol)) g.DrawString(info.Short, f, b, ir.X + (ir.Width - sz.Width) / 2, ir.Y + (ir.Height - sz.Height) / 2);
         }
         else if (info.Icon != null) info.Icon(g, inner, icol);
-        else using (var p = new Pen(Color.FromArgb(120, Theme.Sub), 1.5f) { DashStyle = DashStyle.Dot }) g.DrawEllipse(p, inner.X + 2, inner.Y + 2, 14, 14);
+        else using (var p = new Pen(Color.FromArgb(120, Theme.Sub), 1.5f) { DashStyle = DashStyle.Dot }) g.DrawEllipse(p, inner.X + S(2), inner.Y + S(2), S(14), S(14));
 
         // Title and status
         var tf = Theme.UI(10f); var sf = Theme.UI(8.5f);
@@ -11665,15 +11761,16 @@ class ReorderList : Control
         string desc = divider ? (dividerDesc ?? dividerStyles[Math.Max(0, Math.Min(3, c.DividerStyle))] + " · separates groups") : on ? null : "Hidden";
         using (var tb = new SolidBrush(on ? Theme.Text : Theme.Sub)) using (var sb = new SolidBrush(Theme.Sub))
         {
-            if (desc == null) g.DrawString(title, tf, tb, 68, y + (RowH - tf.GetHeight(g)) / 2);
-            else { g.DrawString(title, tf, tb, 68, y + 6); g.DrawString(desc, sf, sb, 68, y + 26); }
+            float tx = S(68), th = tf.GetHeight(g), dh = sf.GetHeight(g), top = Math.Max(S(2), (RowH - th - dh) / 2f);
+            if (desc == null) g.DrawString(title, tf, tb, tx, y + (RowH - th) / 2);
+            else { g.DrawString(title, tf, tb, tx, y + top); g.DrawString(desc, sf, sb, tx, y + top + th); }
         }
 
         // Switch / remove, then the move buttons
         var sr = SwitchRect(y, divider);
         if (divider)
         {
-            if (hot && hoverPart == "remove") Theme.FillRound(g, sr, 6, Theme.Border);
+            if (hot && hoverPart == "remove") Theme.FillRound(g, sr, Theme.S(6f), Theme.Border);
             Theme.Cross(g, sr, hot && hoverPart == "remove" ? Theme.WarnText : Theme.Sub);
         }
         else Toggle.Draw(g, new RectangleF(sr.X + 1, sr.Y + 1, sr.Width - 3, sr.Height - 3), on, 255);
@@ -11683,7 +11780,7 @@ class ReorderList : Control
 
     static void DrawMove(Graphics g, Rectangle r, bool up, bool enabled, bool hot)
     {
-        if (hot && enabled) Theme.FillRound(g, r, 6, Theme.Border);
+        if (hot && enabled) Theme.FillRound(g, r, Theme.S(6f), Theme.Border);
         Theme.Chevron(g, r, up, enabled ? (hot ? Theme.Text : Theme.Sub) : Color.FromArgb(60, Theme.Sub));
     }
 }
@@ -11692,7 +11789,10 @@ class ReorderList : Control
 class IconPicker : Control
 {
     class Cell { public Rectangle R; public string Tip; public bool Selected; public Action<Graphics, Rectangle> Draw; public Action Click; }
-    const int Cols = 8, CellS = 34, Pad = 10;
+    const int Cols = 8;
+    static int CellS { get { return Theme.S(34); } }
+    static int Pad { get { return Theme.S(10); } }
+    static int S(int v) { return Theme.S(v); }
     static readonly Color[] Swatches =
     {
         Color.FromArgb(255, 95, 95), Color.FromArgb(255, 140, 80), Color.FromArgb(255, 200, 60), Color.FromArgb(240, 230, 120),
@@ -11731,27 +11831,27 @@ class IconPicker : Control
         Color col = info.Color;
         if (!Settings.IsDivider(id))
         {
-            headers.Add(new KeyValuePair<string, int>("Icon", y)); y += 22;
+            headers.Add(new KeyValuePair<string, int>("Icon", y)); y += S(22);
             var labels = new[] { "Default", "No icon", "Text  " + info.Short };
             var values = new[] { "", "none", "text" };
-            int bw = (w - 8) / 3;
+            int bw = (w - S(8)) / 3;
             for (int i = 0; i < 3; i++)
             {
                 string label = labels[i], v = values[i];
-                Add(new Rectangle(Pad + i * (bw + 4), y, bw, 28), null, cur == v, (g, r) => DrawText(g, r, label), () => SetIcon(v));
+                Add(new Rectangle(Pad + i * (bw + S(4)), y, bw, S(28)), null, cur == v, (g, r) => DrawText(g, r, label), () => SetIcon(v));
             }
-            y += 34;
+            y += S(34);
             int n = 0;
             foreach (var kv in Icons.Presets)
             {
                 string name = kv.Key; IconFn fn = kv.Value;
                 Add(new Rectangle(Pad + n % Cols * CellS, y + n / Cols * CellS, CellS, CellS), name, cur == name,
-                    (g, r) => fn(g, new RectangleF(r.X + 8, r.Y + 8, r.Width - 16, r.Height - 16), col), () => SetIcon(name));
+                    (g, r) => fn(g, new RectangleF(r.X + S(8), r.Y + S(8), r.Width - S(16), r.Height - S(16)), col), () => SetIcon(name));
                 n++;
             }
-            y += (n + Cols - 1) / Cols * CellS + 8;
+            y += (n + Cols - 1) / Cols * CellS + S(8);
         }
-        headers.Add(new KeyValuePair<string, int>("Colour", y)); y += 22;
+        headers.Add(new KeyValuePair<string, int>("Colour", y)); y += S(22);
         var custom = c.ColorOf(id);
         for (int i = 0; i <= Swatches.Length; i++)
         {
@@ -11763,9 +11863,9 @@ class IconPicker : Control
             }
             else Add(r, "Custom colour…", custom.HasValue && !Swatches.Any(s => s.ToArgb() == custom.Value.ToArgb()), DrawCustom, () => { if (CustomColour != null) CustomColour(); });
         }
-        y += (Swatches.Length + Cols) / Cols * CellS + 6;
-        Add(new Rectangle(Pad, y, w, 28), null, !custom.HasValue, (g, r) => DrawText(g, r, "Default colour"), () => SetColour(null));
-        y += 28;
+        y += (Swatches.Length + Cols) / Cols * CellS + S(6);
+        Add(new Rectangle(Pad, y, w, S(28)), null, !custom.HasValue, (g, r) => DrawText(g, r, "Default colour"), () => SetColour(null));
+        y += S(28);
         Size = new Size(w + Pad * 2, y + Pad);
     }
 
@@ -11782,12 +11882,12 @@ class IconPicker : Control
 
     static void DrawSwatch(Graphics g, Rectangle r, Color col)
     {
-        Theme.FillRound(g, new RectangleF(r.X + 7, r.Y + 7, r.Width - 14, r.Height - 14), 5, col);
+        Theme.FillRound(g, new RectangleF(r.X + S(7), r.Y + S(7), r.Width - S(14), r.Height - S(14)), Theme.S(5f), col);
     }
 
     static void DrawCustom(Graphics g, Rectangle r)
     {
-        Icons.Palette(g, new RectangleF(r.X + 8, r.Y + 8, r.Width - 16, r.Height - 16), Theme.Sub);
+        Icons.Palette(g, new RectangleF(r.X + S(8), r.Y + S(8), r.Width - S(16), r.Height - S(16)), Theme.Sub);
     }
 
     int CellAt(Point pt) { return cells.FindIndex(x => x.R.Contains(pt)); }
@@ -11818,14 +11918,14 @@ class IconPicker : Control
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Theme.Card);
         using (var b = new SolidBrush(Theme.Sub))
-            foreach (var h in headers) g.DrawString(h.Key, Theme.UI(8.5f, FontStyle.Bold), b, Pad - 2, h.Value);
+            foreach (var h in headers) g.DrawString(h.Key, Theme.UI(8.5f, FontStyle.Bold), b, Pad - S(2), h.Value);
         for (int i = 0; i < cells.Count; i++)
         {
             var cell = cells[i];
             var rr = new RectangleF(cell.R.X + 1, cell.R.Y + 1, cell.R.Width - 2, cell.R.Height - 2);
-            if (i == hover) Theme.FillRound(g, rr, 6, Theme.Border);
-            else if (cell.R.Height == 28) Theme.FillRound(g, rr, 6, Theme.CardHover);
-            if (cell.Selected) Theme.StrokeRound(g, rr, 6, Theme.Accent, 1.8f);
+            if (i == hover) Theme.FillRound(g, rr, Theme.S(6f), Theme.Border);
+            else if (cell.R.Height == S(28)) Theme.FillRound(g, rr, Theme.S(6f), Theme.CardHover);
+            if (cell.Selected) Theme.StrokeRound(g, rr, Theme.S(6f), Theme.Accent, 1.8f);
             cell.Draw(g, cell.R);
         }
     }
@@ -11847,7 +11947,7 @@ class SettingsForm : Form
     readonly System.Windows.Forms.Timer saveTimer = new System.Windows.Forms.Timer { Interval = 400 };
     readonly List<Label> navItems = new List<Label>();
     readonly Panel previewPanel;
-    const int RowW = 580;
+    static int RowW { get { return Theme.S(580); } }
     int gutter = 24; // left edge of the page's content; grows so the column stays centred when the window is wide
     string page = "Stats";
     ReorderList arrangeList;
@@ -11876,9 +11976,9 @@ class SettingsForm : Form
         {
             var g = e.Graphics; g.Clear(Theme.Bg);
             const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-            TextRenderer.DrawText(g, page, Theme.UI(17f, FontStyle.Bold), new Rectangle(gutter + 4, 20, Math.Min(RowW, header.Width - 2 * (gutter + 4)), 32), Theme.Text, one);
+            TextRenderer.DrawText(g, page, Theme.UI(17f, FontStyle.Bold), new Rectangle(gutter + 4, Theme.S(16), Math.Min(RowW, header.Width - 2 * (gutter + 4)), Theme.S(38)), Theme.Text, one);
             string sub; subtitles.TryGetValue(page, out sub);
-            TextRenderer.DrawText(g, sub ?? "", Theme.UI(9.5f), new Rectangle(gutter + 5, 54, Math.Min(RowW, header.Width - 2 * (gutter + 4)), 20), Theme.Sub, one);
+            TextRenderer.DrawText(g, sub ?? "", Theme.UI(9.5f), new Rectangle(gutter + 5, Theme.S(54), Math.Min(RowW, header.Width - 2 * (gutter + 4)), Theme.S(22)), Theme.Sub, one);
         };
         header.Resize += (s, e) => header.Invalidate();
         previewPanel = new Panel { Dock = DockStyle.Top, Height = 74, BackColor = Theme.Bg, Padding = new Padding(28, 2, 28, 14) };
@@ -11936,20 +12036,33 @@ class SettingsForm : Form
         KinetikSuite.Look.Current.Window(Handle); // title bar in the page's colour, light or dark
     }
 
+    // Opens wide enough for the page column at this display scaling, and inside the screen, so the window never needs resizing.
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        Theme.K = DeviceDpi / 96f;
+        var wa = Screen.FromControl(this).WorkingArea;
+        int needW = nav.Width + Theme.S(24) + RowW + SystemInformation.VerticalScrollBarWidth + Theme.S(24);
+        int needH = Theme.S(700);
+        int w = Math.Max(ClientSize.Width, needW), h = Math.Max(ClientSize.Height, needH);
+        w = Math.Min(w, wa.Width - Theme.S(40)); h = Math.Min(h, wa.Height - Theme.S(60));
+        if (w != ClientSize.Width || h != ClientSize.Height) { ClientSize = new Size(w, h); CenterToScreen(); }
+    }
+
     // Keeps the page's column (RowW wide) centred when the window is maximised or on a wide monitor,
     // and the header and taskbar preview lined up with it.
     void Recentre()
     {
         if (right == null || right.ClientSize.Width <= 0) return;
         int w = right.ClientSize.Width;
-        int g = Math.Max(24, (w - RowW - SystemInformation.VerticalScrollBarWidth) / 2);
+        int g = Math.Max(Theme.S(24), (w - RowW - SystemInformation.VerticalScrollBarWidth) / 2);
         if (g != gutter)
         {
             gutter = g;
             header.Invalidate();
         }
-        previewPanel.Padding = new Padding(gutter + 4, 2, Math.Max(28, w - (gutter + 4 + RowW)), 14);
-        if (list != null && list.Padding.Left != gutter) list.Padding = new Padding(gutter, 0, 16, 24);
+        previewPanel.Padding = new Padding(gutter + Theme.S(4), Theme.S(2), Math.Max(Theme.S(28), w - (gutter + Theme.S(4) + RowW)), Theme.S(14));
+        if (list != null && list.Padding.Left != gutter) list.Padding = new Padding(gutter, 0, Theme.S(16), Theme.S(24));
     }
 
     // Moving to a monitor with another resolution or scaling: the window may be resized or the work area may change.
@@ -11962,7 +12075,9 @@ class SettingsForm : Form
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
+        Theme.K = e.DeviceDpiNew / 96f;
         Recentre();
+        if (list != null) BeginInvoke((Action)(() => { if (!IsDisposed) RefreshPage(); }));
     }
 
     protected override void OnResizeEnd(EventArgs e)
@@ -12054,12 +12169,12 @@ class SettingsForm : Form
 
     void Header(string text)
     {
-        list.Controls.Add(new Label { Text = text.ToUpperInvariant(), Font = Theme.UI(8f, FontStyle.Bold), ForeColor = Theme.Sub, AutoSize = false, Size = new Size(RowW, 32), TextAlign = ContentAlignment.BottomLeft, Margin = new Padding(4, 12, 0, 8) });
+        list.Controls.Add(new Label { Text = text.ToUpperInvariant(), Font = Theme.UI(8f, FontStyle.Bold), ForeColor = Theme.Sub, AutoSize = false, Size = new Size(RowW, Theme.S(32)), TextAlign = ContentAlignment.BottomLeft, Margin = new Padding(Theme.S(4), Theme.S(12), 0, Theme.S(8)) });
     }
 
     void Hint(string text, int height = 40)
     {
-        list.Controls.Add(new Label { Text = text, Font = Theme.UI(9.5f), ForeColor = Theme.Sub, AutoSize = false, Size = new Size(RowW, height), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(2, 6, 0, 4) });
+        list.Controls.Add(new Label { Text = text, Font = Theme.UI(9.5f), ForeColor = Theme.Sub, AutoSize = false, Size = new Size(RowW, Theme.S(height)), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(Theme.S(2), Theme.S(6), 0, Theme.S(4)) });
     }
 
     void Add(IconFn icon, Color iconColor, string title, string desc, Control right)
@@ -12116,6 +12231,7 @@ class SettingsForm : Form
     public void ShowPage(string name)
     {
         if (!navIcons.ContainsKey(name)) name = "Stats";
+        Theme.K = DeviceDpi / 96f;
         page = name;
         previewPanel.Visible = HasPreview(name);
         header.Invalidate();
@@ -12174,7 +12290,7 @@ class SettingsForm : Form
         Stat("Vpn", "On while a VPN connection is active");
         Stat("PublicIp", "Your internet address. Asks api.ipify.org every 5 minutes while it's shown.");
         Stat("Ping", "Round-trip time to the address below");
-        var host = new TextBox { Text = c.PingHost, Width = 170, BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
+        var host = new TextBox { Text = c.PingHost, Width = Theme.S(170), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
         Action commit = () => { var v = host.Text.Trim(); if (v != "" && v != c.PingHost) { c.PingHost = v; Apply(); } };
         host.Leave += (s, e) => commit();
         host.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { commit(); e.SuppressKeyPress = true; } };
@@ -12247,7 +12363,7 @@ class SettingsForm : Form
         SliderRow(Icons.Text, c.MiscColor, "Now playing length", "NowPlayingChars", 12, 80, " chars", "Longer titles are shortened to fit");
         Add(Icons.Monitor, c.MiscColor, "Where", "The left corner keeps it apart from your stats. It needs centred taskbar icons; otherwise it joins the stats.",
             Combo(new[] { "Left corner of the taskbar", "With the other stats" }, c.NowPlayingCorner ? 0 : 1, i => { c.NowPlayingCorner = i == 0; Apply(); }, 200));
-        var shift = new NumericUpDown { Minimum = 0, Maximum = 3000, Increment = 10, Value = Math.Max(0, Math.Min(3000, c.NowPlayingOffset)), Width = 90, BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var shift = new NumericUpDown { Minimum = 0, Maximum = 3000, Increment = 10, Value = Math.Max(0, Math.Min(3000, c.NowPlayingOffset)), Width = Theme.S(90), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
         Theme.Number(shift);
         shift.ValueChanged += (s, e) => { c.NowPlayingOffset = (int)shift.Value; Apply(); };
         Add(Icons.Spacing, c.MiscColor, "Shift right", "Pixels from the corner, e.g. to clear the Widgets button", shift);
@@ -12493,7 +12609,7 @@ class SettingsForm : Form
     // A filter list, a search box and an optional button, in one line above a feed.
     Panel Toolbar(string[] filters, Action<int> filter, string cue, Action<string> search, Control extra)
     {
-        var p = new Panel { Size = new Size(RowW, 32), Margin = new Padding(0, 0, 0, 4), BackColor = Theme.Bg };
+        var p = new Panel { Size = new Size(RowW, Theme.S(32)), Margin = new Padding(0, 0, 0, Theme.S(4)), BackColor = Theme.Bg };
         var cb = Combo(filters, 0, filter, 210);
         cb.Location = new Point(0, 1);
         var box = new TextBox { Font = Theme.UI(9.5f) };
@@ -12670,7 +12786,7 @@ class SettingsForm : Form
         foreach (var d in days) for (int h = 0; h < 24; h++) hours[h] += d.Hours[h];
         double total = hours.Sum();
 
-        var tools = new Panel { Size = new Size(RowW, 32), Margin = new Padding(0, 4, 0, 2), BackColor = Theme.Bg };
+        var tools = new Panel { Size = new Size(RowW, Theme.S(32)), Margin = new Padding(0, Theme.S(4), 0, Theme.S(2)), BackColor = Theme.Bg };
         var when = Combo(choices.ToArray(), stRange, i => { stRange = i; BeginInvoke((Action)RefreshPage); }, 210);
         var sort = Combo(new[] { "Sort by screen time", "Sort by processor", "Sort by memory", "Sort by disk" }, stSort, i => { stSort = i; BeginInvoke((Action)RefreshPage); }, 200);
         when.Location = new Point(0, 1); sort.Location = new Point(220, 1);
@@ -12781,13 +12897,13 @@ class SettingsForm : Form
 
     void BuildAbout()
     {
-        var logo = new PictureBox { Size = new Size(64, 64), SizeMode = PictureBoxSizeMode.Zoom, Margin = new Padding(2, 24, 0, 8), BackColor = Theme.Bg };
+        var logo = new PictureBox { Size = new Size(Theme.S(64), Theme.S(64)), SizeMode = PictureBoxSizeMode.Zoom, Margin = new Padding(Theme.S(2), Theme.S(24), 0, Theme.S(8)), BackColor = Theme.Bg };
         logo.Image = LoadLogo(128);
         logo.Disposed += (s, e) => { if (logo.Image != null) logo.Image.Dispose(); };
         list.Controls.Add(logo);
-        list.Controls.Add(new Label { Text = "Kinetik Stats", Font = Theme.UI(16f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = false, Size = new Size(RowW, 36), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, 0, 0, 0) });
+        list.Controls.Add(new Label { Text = "Kinetik Stats", Font = Theme.UI(16f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = false, Size = new Size(RowW, Theme.S(36)), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, 0, 0, 0) });
         Hint("A lightweight stats overlay for the Windows taskbar.", 28);
-        Add(Icons.Info, Theme.Accent, "Version", null, new Label { Text = VersionText, AutoSize = false, Size = new Size(120, 24), TextAlign = ContentAlignment.MiddleRight, ForeColor = Theme.Text, BackColor = Theme.Card, Font = Theme.UI(10f) });
+        Add(Icons.Info, Theme.Accent, "Version", null, new Label { Text = VersionText, AutoSize = false, Size = new Size(Theme.S(120), Theme.S(24)), TextAlign = ContentAlignment.MiddleRight, ForeColor = Theme.Text, BackColor = Theme.Card, Font = Theme.UI(10f) });
         KButton upd = null;
         Updates.Release newer = null;
         upd = Btn("Check for updates", (s, e) =>
@@ -12884,7 +13000,7 @@ class SettingsForm : Form
         var rates = new[] { 15, 30, 60 };
         Add(Icons.Gauge, Theme.Accent, "Animation frame rate", "Smoother looks nicer; lower uses less CPU. Shared with the widget.",
             Combo(new[] { "15 fps (lightest)", "30 fps", "60 fps (smoothest)" }, Math.Max(0, Array.IndexOf(rates, c.AnimFps)), i => { c.AnimFps = rates[i]; Apply(); }, 170));
-        var title = new TextBox { Text = c.WidgetTitle, Width = 170, BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
+        var title = new TextBox { Text = c.WidgetTitle, Width = Theme.S(170), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
         Action commit = () => { var v = title.Text.Trim(); if (v != c.WidgetTitle) { c.WidgetTitle = v; Apply(); } };
         title.Leave += (s, e) => commit();
         title.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { commit(); e.SuppressKeyPress = true; } };
@@ -12940,8 +13056,8 @@ class SettingsForm : Form
         Hint("A slim strip that stays on top of games so you can watch your stats while you play. It shows over games in borderless or windowed mode; exclusive fullscreen hides it.", 48);
 
         Header("Game overlay");
-        Switch(Icons.Gamepad, Theme.Accent, "Show game overlay", "OverlayShow");
-        Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears while a fullscreen or borderless game is in front, and hides when you leave it. Needs admin.");
+        Switch(Icons.Gamepad, Theme.Accent, "Show game overlay", "OverlayShow", "Always on. Turns off when \"Show automatically in games\" is on.");
+        Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears only while a fullscreen or borderless game is in front, and hides when you leave it. The hotkey hides or shows it for that game. Needs admin.");
         Switch(Icons.Monitor, Theme.Accent, "Move to the game's monitor", "OverlayFollow", "Jumps to the same spot on whichever monitor the game is on, and back afterwards. Needs admin.");
         Switch(Icons.Gamepad, Theme.Accent, "Close with the game", "OverlayCloseWithGame", "Turns the overlay off when the game it was showing for closes. Needs admin.");
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F10", "OverlayHotkey", "Shows or hides the overlay from inside a game");
@@ -13084,7 +13200,7 @@ class SettingsForm : Form
         var lan = new Toggle { On = c.WebLan };
         lan.Changed += (s, e) => { c.WebLan = lan.On; Apply(); BeginInvoke((Action)RefreshPage); };
         Add(Icons.Wifi, Theme.Accent, "Allow other devices on my network", "Phones, tablets and PCs on the same network can open it with the link below. Windows may ask to let Kinetik Stats through its firewall.", lan);
-        var port = new NumericUpDown { Minimum = 1024, Maximum = 65535, Value = Math.Max(1024, Math.Min(65535, c.WebPort)), Width = 90, BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var port = new NumericUpDown { Minimum = 1024, Maximum = 65535, Value = Math.Max(1024, Math.Min(65535, c.WebPort)), Width = Theme.S(90), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
         Theme.Number(port);
         port.ValueChanged += (s, e) => { c.WebPort = (int)port.Value; Apply(); };
         Add(Icons.Spacing, Theme.Accent, "Port", "Change it if another app already uses this one", port);
@@ -13129,7 +13245,7 @@ class SettingsForm : Form
         var intervals = new[] { 500, 1000, 2000, 3000, 5000 };
         Add(Icons.Gauge, Theme.Accent, "Update interval", "Slower updates use less CPU",
             Combo(intervals.Select(i => (i / 1000.0) + " s").ToArray(), Array.IndexOf(intervals, c.Interval), i => { c.Interval = intervals[i]; Apply(); }, 110));
-        var off = new NumericUpDown { Minimum = 0, Maximum = 3000, Increment = 10, Value = Math.Max(0, Math.Min(3000, c.Offset)), Width = 90, BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var off = new NumericUpDown { Minimum = 0, Maximum = 3000, Increment = 10, Value = Math.Max(0, Math.Min(3000, c.Offset)), Width = Theme.S(90), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
         Theme.Number(off);
         off.ValueChanged += (s, e) => { c.Offset = (int)off.Value; Apply(); };
         Add(Icons.Spacing, Theme.Accent, "Shift left", "Pixels between the bar and the tray icons", off);
@@ -13185,7 +13301,7 @@ class SettingsForm : Form
         del.Margin = new Padding(6, 0, 0, 0);
         profTools.Controls.Add(del);
         Add(Icons.Layers, Theme.Accent, "Profiles", "Switch between saved setups, e.g. Gaming and Work. Also in the right-click menu.", profTools);
-        var newName = new TextBox { Width = 150, BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
+        var newName = new TextBox { Width = Theme.S(150), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
         var saveTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
         newName.Margin = new Padding(0, 0, 8, 0);
         saveTools.Controls.Add(new FieldBox(newName, 150));
@@ -13213,6 +13329,28 @@ class SettingsForm : Form
         restore.Margin = new Padding(6, 0, 0, 0);
         backupTools.Controls.Add(restore);
         Add(Icons.Gear, Theme.Accent, "Backup", "Save every setting to a file, or restore them from one", backupTools);
+        bool isPortable = Program.PortableDir != null;
+        Add(Icons.Gear, Theme.Accent, "Portable mode",
+            isPortable ? "On: settings and data live in KinetikStats-data next to the exe. Restart after changing." : "Keep settings and data in a folder next to the exe, not in the registry or your profile. Restart to apply.",
+            Btn(isPortable ? "Turn off" : "Turn on", (s, e) =>
+            {
+                try
+                {
+                    var exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                    var marker = Path.Combine(exeDir, KinetikSuite.PortableMode.Marker);
+                    if (isPortable) File.Delete(marker);
+                    else
+                    {
+                        // The current settings come along; history (timeline, screen time, sessions) starts fresh in the new folder.
+                        var dir = Path.Combine(exeDir, KinetikSuite.PortableMode.DataFolder); Directory.CreateDirectory(dir);
+                        File.WriteAllText(Path.Combine(dir, "settings.kinetik"), Profiles.Export(c, true));
+                        File.WriteAllText(marker, "Kinetik Stats portable mode: settings and data are kept in the KinetikStats-data folder next to the exe. Delete this file to go back.\r\n");
+                    }
+                    MessageBox.Show(this, (isPortable ? "Portable mode is off." : "Portable mode is on.") + " Restart Kinetik Stats for it to take effect.", "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    RefreshPage();
+                }
+                catch (Exception ex) { MessageBox.Show(this, "Could not change portable mode in this folder. " + ex.Message, "Kinetik Stats"); }
+            }));
         var folderTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
         folderTools.Controls.Add(Btn("Back up", (s, e) =>
         {

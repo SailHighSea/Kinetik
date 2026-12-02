@@ -150,7 +150,7 @@ Turn it on from the bar's right-click menu (**Game overlay**), in **Settings →
 - **Works in:** borderless and windowed games. Exclusive fullscreen owns the whole display, so no overlay can draw over it. Switch the game to borderless (often called "fullscreen windowed") to see it.
 - **Frame generation aware:** **FPS** counts what reaches your screen, and **Base FPS** the frames the game renders itself, so you can see what DLSS or FSR frame generation adds. Base FPS and **render latency** work in games with NVIDIA Reflex.
 - **Stutter you can see:** **1% and 0.1% lows** over the last 10 seconds, and a **frame-time graph** of the last 3 seconds where spikes are stutters.
-- **Shows itself in games:** with **Show automatically in games** on, it appears while a fullscreen or borderless game is in front and hides when you leave. With several monitors it **moves to the game's monitor**, and it **closes with the game**.
+- **Shows itself in games:** with **Show automatically in games** on, it appears only while a fullscreen or borderless game is in front and hides when you leave (this replaces the always-on **Show game overlay** switch). Ctrl+Shift+F10 then hides or shows it for that game. With several monitors it **moves to the game's monitor**, and it **closes with the game**.
 - **Session summaries:** when a game closes, a notification shows how long you played, the average FPS, the 1% low and the peak GPU temperature. Each session is saved to `Documents\Kinetik Stats\Sessions.csv`.
 - **Benchmarks:** **Ctrl+Shift+F11** records every stat, each update, to a CSV file in `Documents\Kinetik Stats\Benchmarks`, for comparing settings or drivers.
 
@@ -282,6 +282,20 @@ Hover over the bar to see what's missing if the temperature shows `--°C`.
 The **FPS counter**, its lows, frame times and latency, game detection, the top network app, and drive and RAM temperatures also need administrator rights. The gaming stats come from Windows' graphics event tracing, the same data PresentMon uses.
 
 While Base FPS or render latency is shown, games with NVIDIA Reflex measure their own latency a few times a second, as they do with NVIDIA FrameView.
+
+## Development
+
+- Tools (all in `D:pps`): .NET SDK 8.0.428 (`D:pps\dotnet`), Python 3.12 (`D:pps\Python312`, test runner only), NuGet cache `D:pps
+uget\packages`.
+- Run `. .\scripts\env.ps1`, then `.uild-test.ps1`. It runs `testsun-tests.py` and writes a numbered exe to the git-ignored `test\` folder.
+
+## Releases
+
+Releases are built by GitHub Actions, not by hand. **Dev builds:** every push to the `dev` branch publishes a pre-release tagged `vX.Y.Z-dev.N` (X.Y.Z is the version in `KinetikStats.cs`, so bump it first for the next version). Pre-releases are not shown as the latest release, and the app offers them only to users who opt in to test versions. **Full releases:** bump the version in `KinetikStats.cs`, commit, then create and push a tag such as `v5.0.5` (it must match that version). `.github/workflows/release.yml` runs the tests, builds the single-file exe, runs `package.ps1` and `package-portable.ps1`, and attaches `KinetikStats.zip`, `KinetikStats-portable.zip`, their `.sha256` files and `release-manifest.json` to a GitHub release, with the exe checksums in the notes. CI builds are not code signed.
+
+## Portable mode
+
+Create an empty file named `portable.txt` next to `KinetikStats.exe` (or use **Settings → General → Portable mode**) and restart. Settings, timeline, screen time, profiles and game sessions are then kept in a `KinetikStats-data` folder beside the exe, and nothing is written to the registry, your profile or Documents. Delete `portable.txt` to go back. Releases also include `KinetikStats-portable.zip`, which already contains `portable.txt`. The optional run-at-startup entry still lives in the registry, and the shared diagnostics and recovery folders stay in `%LOCALAPPDATA%\Kinetik`.
 
 ## Requirements
 

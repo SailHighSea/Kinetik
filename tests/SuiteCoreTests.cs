@@ -113,6 +113,16 @@ partial class SuiteCoreTests
             Reject(() => Http.Get(url, 100, "KinetikTests", CancellationToken.None, 2000), "oversized response rejected");
             var watch = System.Diagnostics.Stopwatch.StartNew();
             Reject(() => Http.Get(url, 100, "KinetikTests", CancellationToken.None, 200), "stalled body cancelled");
+            var portableRoot = Path.Combine(Path.GetTempPath(), "Kinetik-portable-" + Guid.NewGuid().ToString("N")); var exeDir = Path.Combine(portableRoot, "exe"); Directory.CreateDirectory(exeDir);
+            Check(PortableMode.Dir(exeDir) == null && PortableMode.Pick(null, "usual", "x") == "usual", "not portable without the marker file");
+            File.WriteAllText(Path.Combine(exeDir, PortableMode.Marker), "");
+            var portableDir = PortableMode.Dir(exeDir);
+            Check(portableDir == Path.Combine(exeDir, PortableMode.DataFolder) && PortableMode.Pick(portableDir, "usual", "Timeline.json") == Path.Combine(portableDir, "Timeline.json"), "portable data folder sits beside the exe");
+            Check(PortableMode.Dir(null) == null && PortableMode.Dir("") == null && PortableMode.Dir(Path.Combine(portableRoot, "missing")) == null, "portable mode ignores a missing or empty folder");
+            Directory.Delete(portableRoot, true);
+            Check(OverlayPolicy.Show(true, true, false) == false && OverlayPolicy.Show(true, true, true) && !OverlayPolicy.Show(false, true, false) && OverlayPolicy.Show(true, false, false) && !OverlayPolicy.Show(false, false, true), "automatic overlay mode ignores the manual switch");
+            Check(Math.Abs(FrameGraphMath.Pct(16.7, 33.3) - 50.15) < 0.1, "frame graph guide sits at 16.7 ms");
+            Check(FrameGraphMath.Pct(100, 33.3) == 100 && FrameGraphMath.Pct(-5, 33.3) == 0 && FrameGraphMath.Pct(10, 0) == 100, "frame graph position clamped");
             Check(watch.ElapsedMilliseconds < 1500, "overall HTTP deadline enforced");
         }
         finally { listener.Stop(); server.Join(2000); }

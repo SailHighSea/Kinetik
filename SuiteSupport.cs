@@ -1347,4 +1347,32 @@ namespace KinetikSuite
         }
     }
 #endif
+
+    // Portable mode: a file named portable.txt next to the exe keeps every setting and data file in a folder beside the exe
+    // (KinetikStats-data) instead of the registry, %LOCALAPPDATA%, %APPDATA% and Documents.
+    public static class PortableMode
+    {
+        public const string Marker = "portable.txt", DataFolder = "KinetikStats-data";
+        // The data folder when portable, otherwise null.
+        public static string Dir(string exeDir)
+        {
+            if (string.IsNullOrEmpty(exeDir)) return null;
+            try { return File.Exists(Path.Combine(exeDir, Marker)) ? Path.Combine(exeDir, DataFolder) : null; } catch { return null; }
+        }
+        // Where a data item lives: under the portable folder when portable, otherwise at its usual place.
+        public static string Pick(string portableDir, string usual, string name) { return portableDir == null ? usual : Path.Combine(portableDir, name); }
+    }
+
+    // Whether the game overlay is visible. With "show automatically in games" on, only a game in front shows it;
+    // the manual "always on" switch applies only when automatic mode is off.
+    public static class OverlayPolicy
+    {
+        public static bool Show(bool manual, bool auto, bool gameInFront) { return auto ? gameInFront : manual; }
+    }
+
+    // Position of a frame time (ms) on the 0-100 frame graph whose top is `top` ms.
+    public static class FrameGraphMath
+    {
+        public static double Pct(double ms, double top) { return Math.Max(0, Math.Min(100, ms * 100 / Math.Max(1, top))); }
+    }
 }
