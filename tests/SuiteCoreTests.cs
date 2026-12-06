@@ -121,6 +121,9 @@ partial class SuiteCoreTests
             Check(PortableMode.Dir(null) == null && PortableMode.Dir("") == null && PortableMode.Dir(Path.Combine(portableRoot, "missing")) == null, "portable mode ignores a missing or empty folder");
             Directory.Delete(portableRoot, true);
             Check(OverlayPolicy.Show(true, true, false) == false && OverlayPolicy.Show(true, true, true) && !OverlayPolicy.Show(false, true, false) && OverlayPolicy.Show(true, false, false) && !OverlayPolicy.Show(false, false, true), "automatic overlay mode ignores the manual switch");
+            Check(AppList.Add("a,B", "b.EXE") == "a,B" && AppList.Add("", " chrome.exe ") == "chrome" && AppList.Add(null, ",") == "", "app list adds once, ignoring case, .exe and commas");
+            Check(AppList.Has("Vlc,chrome", "CHROME") && !AppList.Has("Vlc", "vl") && !AppList.Has("Vlc", "") && !AppList.Has(null, "vlc"), "app list lookup is exact and case-insensitive");
+            Check(AppList.Remove("a,b,c", "B.exe") == "a,c" && AppList.Remove("", "x") == "" && AppList.Parse(",, a ,A,").Count == 1, "app list removes and tolerates junk");
             Check(Math.Abs(FrameGraphMath.Pct(16.7, 33.3) - 50.15) < 0.1, "frame graph guide sits at 16.7 ms");
             Check(FrameGraphMath.Pct(100, 33.3) == 100 && FrameGraphMath.Pct(-5, 33.3) == 0 && FrameGraphMath.Pct(10, 0) == 100, "frame graph position clamped");
             Check(watch.ElapsedMilliseconds < 1500, "overall HTTP deadline enforced");

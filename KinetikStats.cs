@@ -57,7 +57,7 @@ class Settings
 
     // What to show. Each id in StatIds is also the name of its on/off field.
     public bool Up = true, Down = true, NetTotal = false, Ping = false, Wifi = false;
-    public bool Cpu = true, CpuCores = false, CpuClock = true, CpuTemp = true, CpuPower = false;
+    public bool Cpu = true, CpuCores = false, CpuClock = true, CpuTemp = true, CpuPower = false, CpuFan = false;
     public bool Ram = true, RamGb = true, RamCommit = false;
     public bool Gpu = true, GpuTemp = true, GpuClock = false, GpuFan = false, GpuVram = false, GpuVramPct = false, GpuPower = false, Fps = false, BaseFps = false;
     public bool FpsLow = false, FpsLow01 = false, FrameTime = false, Latency = false;
@@ -94,6 +94,7 @@ class Settings
     public bool OverlayAuto = false;     // show the overlay by itself while a game is in front
     public bool OverlayFollow = true;    // move the overlay to the monitor the game is on
     public bool OverlayCloseWithGame = true; // turn the overlay off when the game it was shown for closes
+    public string OverlayBlock = "";     // apps (process names, comma-separated) that never count as a game, so the automatic overlay ignores them
     public bool SessionSummary = false;  // log and announce a summary when a game closes
     public bool BenchHotkey = true;      // Ctrl+Shift+F11 records every stat to a CSV file
     public string OverlayOrder = DefaultOverlayOrder, OverlayItems = DefaultOverlayItems;
@@ -140,20 +141,20 @@ class Settings
 
     // Every stat that can appear on the bar, in default order. Dividers ("Sep1", "Sep2", ...) are added by the user.
     // Now playing comes first: the bar grows to the left, so the song's changing length never moves the other stats.
-    public const string DefaultOrder = "NowPlaying,Up,Down,NetTotal,NetApp,Ping,Wifi,PublicIp,Vpn,Cpu,CpuCores,CpuClock,CpuTemp,CpuPower,Ram,RamGb,RamCommit,RamTemp," +
+    public const string DefaultOrder = "NowPlaying,Up,Down,NetTotal,NetApp,Ping,Wifi,PublicIp,Vpn,Cpu,CpuCores,CpuClock,CpuTemp,CpuPower,CpuFan,Ram,RamGb,RamCommit,RamTemp," +
         "Gpu,GpuTemp,GpuHotspot,GpuMemTemp,GpuClock,GpuFan,GpuVram,GpuVramPct,GpuPower,Fps,BaseFps,FpsLow,FpsLow01,FrameTime,Latency," +
         "Disk,DiskRead,DiskWrite,DiskFree,SsdTemp,Processes,Uptime,Clock,Date,PcBattery,BatTime,Batteries";
     public static readonly string[] StatIds = DefaultOrder.Split(',');
 
     // The widget has its own order (grouped by hardware) and its own set of stats that are switched on.
-    public const string DefaultWidgetOrder = "Cpu,CpuTemp,CpuClock,CpuPower,CpuCores,Gpu,GpuTemp,GpuHotspot,GpuMemTemp,GpuClock,GpuFan,GpuVram,GpuVramPct,GpuPower," +
+    public const string DefaultWidgetOrder = "Cpu,CpuTemp,CpuClock,CpuPower,CpuFan,CpuCores,Gpu,GpuTemp,GpuHotspot,GpuMemTemp,GpuClock,GpuFan,GpuVram,GpuVramPct,GpuPower," +
         "Fps,BaseFps,FpsLow,FpsLow01,FrameTime,Latency,Ram,RamGb,RamCommit,RamTemp,Down,Up,NetTotal,NetApp,Ping,Wifi,PublicIp,Vpn," +
         "Disk,DiskRead,DiskWrite,DiskFree,SsdTemp,Processes,Uptime,Clock,Date,PcBattery,BatTime,Batteries,NowPlaying";
     public const string DefaultWidgetItems = "Cpu,CpuTemp,CpuClock,Gpu,GpuTemp,GpuVram,Ram,RamGb,Down,Up,Wifi";
     public static readonly string[] WidgetIds = DefaultWidgetOrder.Split(',');
 
     // The game overlay likewise has its own order and selection, with the frame rate first.
-    public const string DefaultOverlayOrder = "Fps,BaseFps,FpsLow,FpsLow01,FrameTime,Latency,Cpu,CpuTemp,CpuPower,CpuClock,CpuCores," +
+    public const string DefaultOverlayOrder = "Fps,BaseFps,FpsLow,FpsLow01,FrameTime,Latency,Cpu,CpuTemp,CpuPower,CpuFan,CpuClock,CpuCores," +
         "Gpu,GpuTemp,GpuHotspot,GpuMemTemp,GpuPower,GpuClock,GpuFan,GpuVram,GpuVramPct,Ram,RamGb,RamCommit,RamTemp," +
         "Down,Up,NetTotal,NetApp,Ping,Wifi,PublicIp,Vpn,Disk,DiskRead,DiskWrite,DiskFree,SsdTemp,Processes,Uptime,Clock,Date,PcBattery,BatTime,Batteries,NowPlaying";
     public const string DefaultOverlayItems = "Fps,Cpu,CpuTemp,Gpu,GpuTemp,Ram";
@@ -435,7 +436,7 @@ class Snapshot
     public double Latency = double.NaN;                         // Reflex simulation start → present end, ms
     public int GamePid; public string GameName = "";            // the game in front, if one is
     public Rectangle GameScreen;                                // and the bounds of the monitor it's on
-    public double GpuHotspot = double.NaN, GpuMemTemp = double.NaN, SsdTemp = double.NaN, RamTemp = double.NaN;
+    public double GpuHotspot = double.NaN, GpuMemTemp = double.NaN, SsdTemp = double.NaN, RamTemp = double.NaN, CpuFan = double.NaN; // CpuFan in rpm
     public string NetAppName = ""; public double NetAppRate = -1;
     public string PublicIp = "", Vpn = null;                    // Vpn: null = not checked, "" = none, else its name
     public string FpsApp = "", FpsStatus = "";
@@ -454,19 +455,19 @@ class HwSensors
     List<LibreHardwareMonitor.Hardware.IHardware> nvGpus = new List<LibreHardwareMonitor.Hardware.IHardware>();
     string bestGpu;
     public string Error = "";
-    public bool CpuEnabled, DrivesEnabled;
+    public bool CpuEnabled, DrivesEnabled, BoardEnabled;
     DateTime drivesAt = DateTime.MinValue;
     double ssdTemp = double.NaN, ramTemp = double.NaN;
 
     public bool HasCpu { get { return cpu != null; } }
     public List<string> GpuNames { get { return gpus.Select(g => g.Name).ToList(); } }
 
-    public bool Open(bool withCpu, bool withDrives)
+    public bool Open(bool withCpu, bool withDrives, bool withBoard = false)
     {
-        CpuEnabled = withCpu; DrivesEnabled = withDrives;
+        CpuEnabled = withCpu; DrivesEnabled = withDrives; BoardEnabled = withBoard;
         try
         {
-            computer = new LibreHardwareMonitor.Hardware.Computer { IsCpuEnabled = withCpu, IsGpuEnabled = true, IsStorageEnabled = withDrives, IsMemoryEnabled = withDrives };
+            computer = new LibreHardwareMonitor.Hardware.Computer { IsCpuEnabled = withCpu, IsGpuEnabled = true, IsStorageEnabled = withDrives, IsMemoryEnabled = withDrives, IsMotherboardEnabled = withBoard };
             computer.Open();
             nvGpus = computer.Hardware.Where(h => h.HardwareType == LibreHardwareMonitor.Hardware.HardwareType.GpuNvidia).ToList();
             cpu = computer.Hardware.FirstOrDefault(h => h.HardwareType == LibreHardwareMonitor.Hardware.HardwareType.Cpu);
@@ -489,11 +490,11 @@ class HwSensors
             Error = e.GetType().Name + ": " + e.Message;
             Close();
             // The CPU, drive and RAM sensors open in the same call; one of them failing mustn't take AMD / Intel GPUs with it.
-            if (!withCpu && !withDrives) return false;
+            if (!withCpu && !withDrives && !withBoard) return false;
             var err = Error;
             if (!Open(false, false)) return false;
             Error = err;
-            CpuEnabled = withCpu; DrivesEnabled = withDrives; // so the sampler doesn't reopen to retry them every second
+            CpuEnabled = withCpu; DrivesEnabled = withDrives; BoardEnabled = withBoard; // so the sampler doesn't reopen to retry them every second
             return true;
         }
     }
@@ -589,6 +590,48 @@ class HwSensors
             }
         }
         s.SsdTemp = ssdTemp; s.RamTemp = ramTemp;
+    }
+
+    // The CPU fan's speed in rpm from the motherboard's Super I/O chip: a fan named for the CPU, else Fan #1, else the first one turning.
+    public double ReadBoardFan()
+    {
+        if (computer == null) return double.NaN;
+        var fans = new List<LibreHardwareMonitor.Hardware.ISensor>();
+        foreach (var h in computer.Hardware.Where(x => x.HardwareType == LibreHardwareMonitor.Hardware.HardwareType.Motherboard))
+            foreach (var sub in new[] { h }.Concat(h.SubHardware))
+            {
+                try { sub.Update(); } catch { continue; }
+                fans.AddRange(sub.Sensors.Where(x => x.SensorType == LibreHardwareMonitor.Hardware.SensorType.Fan && x.Value.HasValue && x.Value.Value > 0));
+            }
+        var pick = fans.FirstOrDefault(x => x.Name.IndexOf("CPU", StringComparison.OrdinalIgnoreCase) >= 0 && x.Name.IndexOf("Pump", StringComparison.OrdinalIgnoreCase) < 0)
+                ?? fans.FirstOrDefault(x => x.Name == "Fan #1") ?? fans.FirstOrDefault();
+        return pick == null ? double.NaN : pick.Value.Value;
+    }
+
+    // Every CPU, motherboard and GPU sensor with its value, as text, for working out why a reading is missing.
+    public static string Report()
+    {
+        var sb = new System.Text.StringBuilder();
+        var pc = new LibreHardwareMonitor.Hardware.Computer { IsCpuEnabled = true, IsMotherboardEnabled = true, IsGpuEnabled = true };
+        try
+        {
+            pc.Open();
+            sb.AppendLine("Kinetik Stats sensor report. Admin: " + Program.IsAdmin + ", PawnIO: " + Program.PawnIOInstalled);
+            Action<LibreHardwareMonitor.Hardware.IHardware, string> dump = null;
+            dump = (h, indent) =>
+            {
+                try { h.Update(); } catch { }
+                sb.AppendLine(indent + h.HardwareType + ": " + h.Name);
+                foreach (var s in h.Sensors.OrderBy(x => x.SensorType.ToString()).ThenBy(x => x.Name))
+                    sb.AppendLine(indent + "  " + s.SensorType + " | " + s.Name + " = " + (s.Value.HasValue ? s.Value.Value.ToString("0.#", CultureInfo.InvariantCulture) : "no value"));
+                foreach (var sub in h.SubHardware) dump(sub, indent + "  ");
+            };
+            foreach (var h in pc.Hardware) dump(h, "");
+            if (!pc.Hardware.Any(h => h.HardwareType == LibreHardwareMonitor.Hardware.HardwareType.Cpu)) sb.AppendLine("No CPU found by the sensor library.");
+        }
+        catch (Exception e) { sb.AppendLine("Failed: " + e.GetType().Name + ": " + e.Message); }
+        finally { try { pc.Close(); } catch { } }
+        return sb.ToString();
     }
 
     public void ReadCpu(out double temp, out double power)
@@ -1118,6 +1161,7 @@ class Sampler
         if (AnyGpuStat) ReadGpu(s);
         if (sensors != null && (WantGpuExtra || WantDrives))
             try { sensors.ReadExtra(NvidiaChosen ? gpuName : cfg.GpuSource, NvidiaChosen, WantDrives, s); } catch { }
+        if (sensors != null && WantBoard) try { s.CpuFan = sensors.ReadBoardFan(); } catch { }
         ReadTrace(s);
         ManageWeb(s);
 
@@ -1411,11 +1455,12 @@ class Sampler
         bool wantCpu = Program.IsAdmin && (cfg.Wants("CpuTemp") || cfg.Wants("CpuPower"));
         bool wantGpu = (AnyGpuStat && !NvidiaChosen) || gpuScanRequested || WantGpuExtra;
         bool wantDrives = WantDrives;
-        if (wantCpu || wantGpu || wantDrives)
+        bool wantBoard = WantBoard;
+        if (wantCpu || wantGpu || wantDrives || wantBoard)
         {
             sensorsIdleSince = DateTime.MaxValue;
-            if (sensors != null && ((wantCpu && !sensors.CpuEnabled) || (wantDrives && !sensors.DrivesEnabled))) CloseSensors();
-            if (sensors == null && !sensorsFailed) OpenSensors(wantCpu, wantDrives);
+            if (sensors != null && ((wantCpu && !sensors.CpuEnabled) || (wantDrives && !sensors.DrivesEnabled) || (wantBoard && !sensors.BoardEnabled))) CloseSensors();
+            if (sensors == null && !sensorsFailed) OpenSensors(wantCpu, wantDrives, wantBoard);
             gpuScanRequested = false;
         }
         else if (sensors != null)
@@ -1426,14 +1471,15 @@ class Sampler
     }
 
     bool WantGpuExtra { get { return cfg.Wants("GpuHotspot") || cfg.Wants("GpuMemTemp"); } }
+    bool WantBoard { get { return Program.IsAdmin && cfg.Wants("CpuFan"); } }
     bool WantDrives { get { return Program.IsAdmin && (cfg.Wants("SsdTemp") || cfg.Wants("RamTemp")); } }
 
-    void OpenSensors(bool withCpu, bool withDrives)
+    void OpenSensors(bool withCpu, bool withDrives, bool withBoard)
     {
         try
         {
             var hw = new HwSensors();
-            if (!hw.Open(withCpu, withDrives)) { sensorStatus = "unavailable (" + hw.Error + ")"; sensorsFailed = true; return; }
+            if (!hw.Open(withCpu, withDrives, withBoard)) { sensorStatus = "unavailable (" + hw.Error + ")"; sensorsFailed = true; return; }
             sensorStatus = hw.Error != "" ? "unavailable (" + hw.Error + ")" : "";
             sensors = hw;
             lhmGpus = hw.GpuNames;
@@ -2234,6 +2280,7 @@ static class Stats
         { "GpuMemTemp", new[] { "GPU memory temperature", "Memory chip", "GpuColor", "GMEM" } },
         { "SsdTemp", new[] { "Drive temperature (hottest)", "Drive", "DiskColor", "SSD" } },
         { "RamTemp", new[] { "RAM temperature", "RAM stick", "RamColor", "RAMT" } },
+        { "CpuFan", new[] { "CPU fan speed", "Fan", "CpuColor", "CFAN" } },
         { "NetApp", new[] { "Top network app", "Up / down", "DownColor", "APP" } },
         { "PublicIp", new[] { "Public IP address", "Globe", "UpColor", "IP" } },
         { "Vpn", new[] { "VPN status", "Signal", "UpColor", "VPN" } },
@@ -3188,6 +3235,7 @@ class StatsBar : Form
             case "RamGb": return s.RamUsed;
             case "RamCommit": return s.Commit;
             case "RamTemp": return s.RamTemp;
+            case "CpuFan": return s.CpuFan;
             case "Gpu": return s.HasGpu ? s.GpuUtil : double.NaN;
             case "GpuTemp": return s.HasGpu ? s.GpuTemp : double.NaN;
             case "GpuHotspot": return s.GpuHotspot;
@@ -3224,6 +3272,7 @@ class StatsBar : Form
             case "GpuClock": return v.ToString("0") + " MHz";
             case "CpuTemp": case "GpuTemp": case "GpuHotspot": case "GpuMemTemp": case "SsdTemp": case "RamTemp": return v.ToString("0") + "°C";
             case "CpuPower": case "GpuPower": return v.ToString("0") + " W";
+            case "CpuFan": return v.ToString("0") + " rpm";
             case "RamGb": case "GpuVram": return v.ToString("0.0") + " GB";
             case "DiskFree": return SizeGb(v);
             case "Fps": case "BaseFps": case "FpsLow": case "FpsLow01": return v.ToString("0") + " fps";
@@ -3454,6 +3503,7 @@ class StatsBar : Form
                 case "GpuMemTemp": addTemp(s.GpuMemTemp, 100); break;
                 case "SsdTemp": addTemp(s.SsdTemp, 70); break;
                 case "RamTemp": addTemp(s.RamTemp, 85); break;
+                case "CpuFan": if (!double.IsNaN(s.CpuFan)) add(s.CpuFan.ToString("0") + " rpm", "8888 rpm", val); break;
                 case "NetApp":
                     if (s.NetAppRate < 0) add("--", "", dim);
                     else
@@ -4242,6 +4292,16 @@ class GameWatch
 
     public void Suppress() { suppressedPid = cur != null ? cur.Pid : -1; AutoOverlay = false; }
 
+    // The game in front, as far as the overlay knows (null when none).
+    public string GameName { get { return cur != null && InGame ? cur.Name : null; } }
+
+    // "Not in this app": the app joins the blocked list and stops counting as a game right away.
+    public void Block(string name)
+    {
+        c.OverlayBlock = KinetikSuite.AppList.Add(c.OverlayBlock, name); c.Save();
+        cur = null; AutoOverlay = false; lastGameAt = DateTime.MinValue; overlayGame = 0; suppressedPid = 0;
+    }
+
     // ---- sessions
     class Session
     {
@@ -4257,18 +4317,19 @@ class GameWatch
     public void OnSample(Snapshot s)
     {
         var now = DateTime.UtcNow;
-        if (s.GamePid != 0)
+        int gamePid = s.GamePid != 0 && KinetikSuite.AppList.Has(c.OverlayBlock, s.GameName) ? 0 : s.GamePid; // a blocked app is never a game
+        if (gamePid != 0)
         {
             lastGameAt = now;
             GameScreen = s.GameScreen;
-            if (c.OverlayAuto && s.GamePid != suppressedPid) AutoOverlay = true;
-            if (cur == null || cur.Pid != s.GamePid)
+            if (c.OverlayAuto && gamePid != suppressedPid) AutoOverlay = true;
+            if (cur == null || cur.Pid != gamePid)
             {
                 if (cur != null) End(cur);
-                cur = new Session { Pid = s.GamePid, Name = s.GameName, Start = now };
+                cur = new Session { Pid = gamePid, Name = s.GameName, Start = now };
             }
             cur.LastSeen = now;
-            if (c.OverlayShow) overlayGame = s.GamePid;
+            if (c.OverlayShow) overlayGame = gamePid;
             if (!double.IsNaN(s.Fps)) { cur.FpsSum += s.Fps; cur.FpsCount++; }
             if (!double.IsNaN(s.FpsLow)) { cur.LowSum += s.FpsLow; cur.LowCount++; }
             cur.PeakCpu = Max(cur.PeakCpu, s.CpuTemp);
@@ -7773,7 +7834,7 @@ class IconAnim : IDisposable
         string k;
         if (icon != null && iconKinds.TryGetValue(icon, out k)) return k;
         if (id == null || id == "DiskFree") return "shine";
-        if (id == "GpuFan") return "spinany";
+        if (id == "GpuFan" || id == "CpuFan") return "spinany";
         if (id.EndsWith("Temp")) return "heat";
         if (id.EndsWith("Power")) return "zap";
         if (id == "Ping") return "heart";
@@ -7837,6 +7898,7 @@ class IconAnim : IDisposable
             case "GpuMemTemp": return Clamp((s.GpuMemTemp - 30) / 80);
             case "SsdTemp": return Clamp((s.SsdTemp - 25) / 50);
             case "RamTemp": return Clamp((s.RamTemp - 25) / 60);
+            case "CpuFan": return Clamp(s.CpuFan / 2500);
             case "NetApp": return Rate(s.NetAppRate);
             case "Processes": return Clamp(s.Processes / 600.0);
             case "PcBattery": return SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online ? 0.6 : 0.1;
@@ -8964,6 +9026,7 @@ class WidgetForm : Form
             case "GpuMemTemp": TempRow(row, "GPU memory", s.GpuMemTemp, 100); break;
             case "SsdTemp": TempRow(row, "Drive temperature", s.SsdTemp, 70); break;
             case "RamTemp": TempRow(row, "RAM temperature", s.RamTemp, 85); break;
+            case "CpuFan": if (!double.IsNaN(s.CpuFan)) Graph(row("CPU fan", s.CpuFan.ToString("0") + " rpm"), s.CpuFan, 0, 500); break;
             case "NetApp":
                 if (s.NetAppRate < 0) { r = row("Top network app", "--"); r.Dim = true; }
                 else Graph(row(s.NetAppName != "" ? "Top app (" + s.NetAppName + ")" : "Top network app", StatsBar.Speed(s.NetAppRate)), s.NetAppRate, 0, 10240);
@@ -9349,6 +9412,20 @@ class OverlayForm : Form
         menu.Items.Add("Overlay settings…", null, (s, e) => bar.OpenSettings("Overlay"));
         menu.Items.Add(lockItem);
         menu.Items.Add("Hide overlay", null, (s, e) => bar.SetOverlay(false));
+        var blockItem = new ToolStripMenuItem("Not in this app");
+        blockItem.Click += (s, e) =>
+        {
+            var game = bar.Watch.GameName;
+            if (game == null) return;
+            bar.Watch.Block(game); bar.NotifySettings("Overlay"); bar.Render(true);
+        };
+        menu.Items.Add(blockItem);
+        menu.Opening += (s, e) =>
+        {
+            var game = bar.Watch.GameName;
+            blockItem.Visible = c.OverlayAuto && game != null;
+            if (game != null) blockItem.Text = "Never show in " + game.Replace("&", "&&");
+        };
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Kinetik Stats settings…", null, (s, e) => bar.OpenSettings(null));
         animTimer.Tick += (s, e) => { animTimer.Interval = 1000 / Math.Max(10, c.AnimFps); AnimFrame(); };
@@ -12303,6 +12380,21 @@ class SettingsForm : Form
         Stat("CpuTemp", !Program.IsAdmin ? "Needs admin for an exact reading – see General → Run as administrator"
             : Program.PawnIOInstalled ? "Via LibreHardwareMonitor sensors" : "Needs the PawnIO driver for an exact reading – see General");
         Stat("CpuPower", "Package power in watts");
+        Stat("CpuFan", Program.IsAdmin ? "Speed of the fan on the CPU header, read from the motherboard's chip. Shows only if your board reports one." : "Needs admin");
+        Add(Icons.Thermo, c.TempColor, "Sensor report", "Copies every CPU, motherboard and GPU sensor the app can see, to find out why a reading is missing", Btn("Copy report", (s, e) =>
+        {
+            var btn = (Control)s; btn.Enabled = false;
+            System.Threading.Tasks.Task.Run(() => HwSensors.Report()).ContinueWith(t =>
+            {
+                if (IsDisposed) return;
+                BeginInvoke((Action)(() =>
+                {
+                    btn.Enabled = true;
+                    try { Clipboard.SetText(t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? t.Result : "Report failed"); MessageBox.Show(this, "The sensor report is on your clipboard. Paste it into a message or a text file.", "Kinetik Stats"); }
+                    catch (Exception ex) { MessageBox.Show(this, "Couldn't copy the report.\n\n" + ex.Message, "Kinetik Stats"); }
+                }));
+            });
+        }));
 
         Header("Memory");
         Stat("Ram"); Stat("RamGb");
@@ -13065,6 +13157,25 @@ class SettingsForm : Form
         Add(Icons.Monitor, Theme.Accent, "Position", "Drag it while unlocked. This moves it back to the top-left corner.", Btn("Reset position", (s, e) => { c.OverlayX = c.OverlayY = int.MinValue; Apply(); }));
         if (!Program.IsAdmin)
             Add(Icons.Monitor, c.GpuColor, "FPS counter needs admin", "Frame rates are read from Windows' graphics events", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
+
+        Header("Apps the overlay ignores");
+        Hint("Apps listed here never count as a game: no automatic overlay and no session log. Add one by process name (e.g. vlc), or right-click the overlay in a game and choose \"Never show in …\".", 48);
+        var blockBox = new TextBox { Width = Theme.S(150), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
+        var blockTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
+        blockBox.Margin = new Padding(0, 0, 8, 0);
+        blockTools.Controls.Add(new FieldBox(blockBox, 150));
+        blockTools.Controls.Add(Btn("Add", (s, e) =>
+        {
+            var n = KinetikSuite.AppList.Clean(blockBox.Text);
+            if (n == "") { blockBox.Focus(); return; }
+            c.OverlayBlock = KinetikSuite.AppList.Add(c.OverlayBlock, n); Apply(); RefreshPage();
+        }, true));
+        Add(Icons.Gamepad, Theme.Accent, "Add an app", "Its process name, without .exe", blockTools);
+        foreach (var app in KinetikSuite.AppList.Parse(c.OverlayBlock))
+        {
+            var name = app;
+            Add(Icons.Gamepad, Theme.Accent, name, "Ignored by the game overlay", Btn("Remove", (s, e) => { c.OverlayBlock = KinetikSuite.AppList.Remove(c.OverlayBlock, name); Apply(); RefreshPage(); }));
+        }
 
         Header("Sessions and benchmarks");
         Switch(Icons.List, Theme.Accent, "Session summary", "SessionSummary", "When a game closes: play time, average FPS, 1% low and peak temperatures, saved to a log. Needs admin.");

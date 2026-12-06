@@ -1370,6 +1370,40 @@ namespace KinetikSuite
         public static bool Show(bool manual, bool auto, bool gameInFront) { return auto ? gameInFront : manual; }
     }
 
+    // A comma-separated list of process names (no ".exe", any case) kept in one settings string, e.g. the apps the game overlay ignores.
+    public static class AppList
+    {
+        public static string Clean(string name)
+        {
+            name = (name ?? "").Trim().Replace(",", "");
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0, name.Length - 4);
+            return name.Length > 64 ? name.Substring(0, 64) : name;
+        }
+        public static List<string> Parse(string list)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var result = new List<string>();
+            foreach (var part in (list ?? "").Split(','))
+            { var n = Clean(part); if (n != "" && seen.Add(n)) result.Add(n); }
+            return result;
+        }
+        public static bool Has(string list, string name)
+        {
+            name = Clean(name);
+            return name != "" && Parse(list).Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
+        }
+        public static string Add(string list, string name)
+        {
+            var items = Parse(list); name = Clean(name);
+            if (name != "" && !Has(list, name)) items.Add(name);
+            return string.Join(",", items);
+        }
+        public static string Remove(string list, string name)
+        {
+            name = Clean(name);
+            return string.Join(",", Parse(list).Where(x => !string.Equals(x, name, StringComparison.OrdinalIgnoreCase)));
+        }
+    }
+
     // Position of a frame time (ms) on the 0-100 frame graph whose top is `top` ms.
     public static class FrameGraphMath
     {
