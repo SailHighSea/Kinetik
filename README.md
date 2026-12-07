@@ -129,7 +129,7 @@ Everything about the widget is set on the **Widget** page in Settings:
 - About 15 MB of memory in use. v1.0 used about 100 MB.
 - Only redraws when something on the bar has actually changed
 - Sensors, performance counters, the Bluetooth battery scan and ping only run while their stats are switched on. The LibreHardwareMonitor sensor library only loads when a stat needs it, and unloads after a minute when nothing does.
-- Hands unused memory back to Windows after startup and after closing Settings
+- Hands unused memory back to Windows after startup, after closing Settings or the dashboard, and after the game overlay or desktop widget goes away
 
 ## Game overlay
 
@@ -270,7 +270,7 @@ Windows SmartScreen may warn you because the exe isn't code-signed. Click **More
 Windows doesn't provide CPU temperatures to normal apps, so Kinetik Stats reads them through [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)'s library, which is built into the exe. This requires:
 
 - **Administrator rights:** right-click the bar and choose **Restart as administrator**. To have it start elevated automatically, turn on **Run at startup** while it's running as admin.
-- **The PawnIO driver:** it's installed along with the LibreHardwareMonitor app, or you can get it from [pawnio.eu](https://pawnio.eu). If it's missing, **Settings → General** says so and has a **Get PawnIO** button. Restart Kinetik Stats after installing it.
+- **The PawnIO driver:** if it's missing and Kinetik Stats is running as administrator, **Settings → General** has an **Install PawnIO** button. After you confirm, it downloads the [official installer](https://github.com/namazso/PawnIO.Setup/releases/latest), checks it is signed by PawnIO's author, runs it and offers to restart Kinetik Stats. You can also get it from [pawnio.eu](https://pawnio.eu), and it comes with the LibreHardwareMonitor app.
 
 Without these, Kinetik Stats falls back to what Windows provides itself:
 

@@ -1404,6 +1404,85 @@ namespace KinetikSuite
         }
     }
 
+    // The official PawnIO installer, and the checks a downloaded copy must pass before it is run: a signature Windows
+    // trusts, made with the PawnIO author's certificate.
+    public static class PawnIOSetup
+    {
+        public const string Url = "https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe";
+
+        public static bool IsExpectedSigner(string subject)
+        {
+            if (string.IsNullOrEmpty(subject)) return false;
+            try
+            {
+                // One field per line, so text inside another field's quoted value can't pass for the organisation.
+                var fields = new System.Security.Cryptography.X509Certificates.X500DistinguishedName(subject)
+                    .Decode(System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags.UseNewLines)
+                    .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                return fields.Contains("O=namazso") && fields.Contains("CN=namazso.eu");
+            }
+            catch (CryptographicException) { return false; }
+        }
+
+        public static bool IsAuthentic(string path)
+        {
+            try
+            {
+                if (!Trusted(path)) return false;
+                return IsExpectedSigner(System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path).Subject);
+            }
+            catch (CryptographicException) { return false; }
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct FileInfoData
+        {
+            public uint Size;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] public string Path;
+            public IntPtr File, KnownSubject;
+        }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct TrustData
+        {
+            public uint Size;
+            public IntPtr PolicyCallbackData, SipClientData;
+            public uint UiChoice, RevocationChecks, UnionChoice;
+            public IntPtr File;
+            public uint StateAction;
+            public IntPtr StateData, UrlReference;
+            public uint ProvFlags, UiContext;
+            public IntPtr SignatureSettings;
+        }
+        [System.Runtime.InteropServices.DllImport("wintrust.dll")]
+        static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
+
+        // Authenticode check of the file's own signature, including that no certificate in its chain was revoked.
+        static bool Trusted(string path)
+        {
+            var file = new FileInfoData { Path = path };
+            file.Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(FileInfoData));
+            var memory = System.Runtime.InteropServices.Marshal.AllocHGlobal((int)file.Size);
+            try
+            {
+                System.Runtime.InteropServices.Marshal.StructureToPtr(file, memory, false);
+                // No UI, check the whole chain for revocation, verify a file.
+                var data = new TrustData { UiChoice = 2, RevocationChecks = 1, UnionChoice = 1, File = memory, StateAction = 1 };
+                data.Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(TrustData));
+                var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+                var window = new IntPtr(-1);
+                int result = WinVerifyTrust(window, ref action, ref data);
+                data.StateAction = 2; // release the state
+                WinVerifyTrust(window, ref action, ref data);
+                return result == 0;
+            }
+            finally
+            {
+                System.Runtime.InteropServices.Marshal.DestroyStructure(memory, typeof(FileInfoData));
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(memory);
+            }
+        }
+    }
+
     // Position of a frame time (ms) on the 0-100 frame graph whose top is `top` ms.
     public static class FrameGraphMath
     {

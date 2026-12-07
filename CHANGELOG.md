@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- PawnIO: the "Get PawnIO" button is now "Install PawnIO". After a confirmation it downloads the official installer from GitHub into an administrator-only temporary folder, runs it only if its signature is trusted and belongs to PawnIO's author, then offers to restart. Failures offer the website instead.
+- Lower memory use (ported from upstream's v5 memory work, staying on .NET 8): the CPU name and rated clock come from the registry, so WMI only loads when something else needs it (the CPU clock reading may differ by a few MHz); the FPS meter no longer keeps closed processes forever; sensor lookups allocate less; memory is trimmed after the game overlay closes or the desktop widget is switched off; non-concurrent GC, GC ConserveMemory and no tiered PGO.
 - Releases: `.github/workflows/release.yml` tests, builds, packages and publishes `KinetikStats.zip` and `KinetikStats-portable.zip` (with checksums). A `v*` tag makes a full release; a push to the `dev` branch makes a pre-release tagged `vX.Y.Z-dev.N`. `.github/` is no longer git-ignored.
 - Portable mode: put a `portable.txt` file next to the exe (or use Settings → General → Portable mode) and settings, timeline, screen time, profiles and sessions are kept in `KinetikStats-data` beside the exe. Nothing is read from or written to the registry, `%LOCALAPPDATA%`, `%APPDATA%` or Documents (except the optional Run-at-startup entry and the suite's shared diagnostics and recovery folders).
 - Settings window opens wide enough for its page column at any display scaling, and inside the screen, so it no longer needs resizing.

@@ -21,7 +21,33 @@ modules = ['using System; using System.Collections.Generic; using System.Linq; u
 cases = []
 for source in sources:
     text = source.read_text()
-    if source.stem == 'KinetikCalendar':
+    if source.stem == 'KinetikStats':
+        sweep = text[text.index('    long lastSweep;'):text.index('    // Frames per second over the last second of the process')]
+        modules.append('''class SweepProbe {
+class Proc { public long Last; public Dictionary<ulong, long> SimStart = new Dictionary<ulong, long>(); }
+readonly Dictionary<int, Proc> procs = new Dictionary<int, Proc>();
+public void Add(int pid, long last, params long[] simStarts) { var p = new Proc { Last = last }; for (int i = 0; i < simStarts.Length; i++) p.SimStart[(ulong)i] = simStarts[i]; procs[pid] = p; }
+public string Sweep(long now) { SweepDead(now, 1); return string.Join(",", procs.Keys.OrderBy(k => k).Select(k => k.ToString()).ToArray()); }
+''' + sweep + '}')
+        lookup = text[text.index('    static double Value(LibreHardwareMonitor.Hardware.IHardware'):text.index('    // Fills the GPU fields of the snapshot')]
+        modules.append('''namespace LibreHardwareMonitor.Hardware { enum SensorType { Load, Temperature } class ISensor { public SensorType SensorType; public float? Value; public string Name; } class IHardware { public ISensor[] Sensors; } }
+class SensorProbe {
+''' + lookup + '''public static double Find(LibreHardwareMonitor.Hardware.IHardware hw, params string[] names) { return Value(hw, LibreHardwareMonitor.Hardware.SensorType.Temperature, names); }
+}''')
+        cases.append('''var sweeper = new SweepProbe(); sweeper.Add(1, 100); sweeper.Add(2, 80); sweeper.Add(3, 80, 95); sweeper.Add(4, 10, 20);
+Check(sweeper.Sweep(100) == "1,3", "FPS sweep drops idle processes, including ones with only old unpresented frames");
+sweeper.Add(5, 0);
+Check(sweeper.Sweep(114) == "1,3,5", "FPS sweep waits 15 seconds between passes");
+Check(sweeper.Sweep(116) == "", "FPS sweep resumes after 15 seconds");
+var hardware = new LibreHardwareMonitor.Hardware.IHardware { Sensors = new[] {
+    new LibreHardwareMonitor.Hardware.ISensor { SensorType = LibreHardwareMonitor.Hardware.SensorType.Load, Value = 1, Name = "Core" },
+    new LibreHardwareMonitor.Hardware.ISensor { SensorType = LibreHardwareMonitor.Hardware.SensorType.Temperature, Name = "Core" },
+    new LibreHardwareMonitor.Hardware.ISensor { SensorType = LibreHardwareMonitor.Hardware.SensorType.Temperature, Value = 50, Name = "Hot Spot" },
+    new LibreHardwareMonitor.Hardware.ISensor { SensorType = LibreHardwareMonitor.Hardware.SensorType.Temperature, Value = 40, Name = "Package" } } };
+Check(SensorProbe.Find(hardware, "Package", "Hot Spot") == 40, "sensor lookup follows name priority, not sensor order");
+Check(SensorProbe.Find(hardware) == 50, "sensor lookup with no names takes the first reading of that type");
+Check(double.IsNaN(SensorProbe.Find(hardware, "Core")), "sensor lookup ignores other types and empty values");''')
+    elif source.stem == 'KinetikCalendar':
         modules.append('class Feed {}\n' + text[text.index('class CalEvent\n'):text.index('// ======================================================================= Demo')])
         cases.append('''var recurrence = typeof(Ics).GetMethod("Recur", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
 var occurrences = (IEnumerable<DateTime>)recurrence.Invoke(null, new object[] { new DateTime(2024,1,31,9,0,0), "FREQ=DAILY;BYMONTHDAY=-1;COUNT=3", TimeZoneInfo.Utc, new DateTime(2024,4,1) });

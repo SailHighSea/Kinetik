@@ -124,6 +124,11 @@ partial class SuiteCoreTests
             Check(AppList.Add("a,B", "b.EXE") == "a,B" && AppList.Add("", " chrome.exe ") == "chrome" && AppList.Add(null, ",") == "", "app list adds once, ignoring case, .exe and commas");
             Check(AppList.Has("Vlc,chrome", "CHROME") && !AppList.Has("Vlc", "vl") && !AppList.Has("Vlc", "") && !AppList.Has(null, "vlc"), "app list lookup is exact and case-insensitive");
             Check(AppList.Remove("a,b,c", "B.exe") == "a,c" && AppList.Remove("", "x") == "" && AppList.Parse(",, a ,A,").Count == 1, "app list removes and tolerates junk");
+            Check(PawnIOSetup.IsExpectedSigner("E=admin@namazso.eu, CN=namazso.eu, O=namazso, L=Debrecen, C=HU"), "PawnIO signer accepted");
+            Check(!PawnIOSetup.IsExpectedSigner("CN=namazso.eu, O=Other") && !PawnIOSetup.IsExpectedSigner("CN=namazso.eu.example, O=namazso") && !PawnIOSetup.IsExpectedSigner("CN=\"x, O=namazso, CN=namazso.eu\", O=Other") && !PawnIOSetup.IsExpectedSigner("not a name") && !PawnIOSetup.IsExpectedSigner(null), "look-alike and malformed signers rejected");
+            var unsigned = Path.Combine(Path.GetTempPath(), "Kinetik-unsigned-" + Guid.NewGuid().ToString("N") + ".exe"); File.WriteAllText(unsigned, "MZ not a signed program");
+            Check(Environment.OSVersion.Platform != PlatformID.Win32NT || !PawnIOSetup.IsAuthentic(unsigned), "unsigned installer is refused");
+            File.Delete(unsigned);
             Check(Math.Abs(FrameGraphMath.Pct(16.7, 33.3) - 50.15) < 0.1, "frame graph guide sits at 16.7 ms");
             Check(FrameGraphMath.Pct(100, 33.3) == 100 && FrameGraphMath.Pct(-5, 33.3) == 0 && FrameGraphMath.Pct(10, 0) == 100, "frame graph position clamped");
             Check(watch.ElapsedMilliseconds < 1500, "overall HTTP deadline enforced");

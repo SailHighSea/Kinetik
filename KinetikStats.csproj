@@ -29,7 +29,17 @@
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- Memory. A taskbar app has a small heap and mostly sits idle, so:
+         - no background GC thread: full collections of a heap this size take a few milliseconds anyway;
+         - ConserveMemory (below) compacts the large object heap rather than letting it grow with fragmentation;
+         - no tiered PGO: skips the instrumented code and profile data the JIT keeps for hot methods. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <TieredPGO>false</TieredPGO>
   </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Include="KinetikStats.cs;SuiteSupport.cs" />
     <EmbeddedResource Include="icon.ico" LogicalName="icon.ico" />

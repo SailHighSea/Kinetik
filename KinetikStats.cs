@@ -509,13 +509,15 @@ class HwSensors
     // An empty candidate list matches any sensor of that type.
     static double Value(LibreHardwareMonitor.Hardware.IHardware hw, LibreHardwareMonitor.Hardware.SensorType type, params string[] names)
     {
-        var sensors = hw.Sensors.Where(s => s.SensorType == type && s.Value.HasValue).ToList();
+        // Runs a dozen times a sample, so it walks the sensor array directly instead of building lists.
+        var sensors = hw.Sensors;
         foreach (var n in names)
-        {
-            var s = sensors.FirstOrDefault(x => x.Name == n);
-            if (s != null) return s.Value.Value;
-        }
-        return names.Length == 0 && sensors.Count > 0 ? sensors[0].Value.Value : double.NaN;
+            foreach (var s in sensors)
+                if (s.SensorType == type && s.Value.HasValue && s.Name == n) return s.Value.Value;
+        if (names.Length == 0)
+            foreach (var s in sensors)
+                if (s.SensorType == type && s.Value.HasValue) return s.Value.Value;
+        return double.NaN;
     }
 
     // Fills the GPU fields of the snapshot from an AMD / Intel card. Empty name = auto.
@@ -889,13 +891,32 @@ class FpsMeter
         return procs.TryGetValue(pid, out p) && now - p.Last <= 3 * f ? p : null; // events can arrive up to a second late
     }
 
+    long lastSweep;
+
+    // Forgets processes with nothing in the last 15 seconds, checked every 15 seconds rather than on every read. A process
+    // whose last Reflex frames never presented used to be kept forever, so that counts too once those frames are old.
+    void SweepDead(long now, long f)
+    {
+        if (now - lastSweep < 15 * f) return;
+        lastSweep = now;
+        List<int> dead = null;
+        foreach (var kv in procs)
+        {
+            if (now - kv.Value.Last <= 15 * f) continue;
+            bool recent = false;
+            foreach (var t in kv.Value.SimStart.Values) if (now - t <= 15 * f) { recent = true; break; }
+            if (!recent) (dead ?? (dead = new List<int>())).Add(kv.Key);
+        }
+        if (dead != null) foreach (var pid in dead) procs.Remove(pid);
+    }
+
     // Frames per second over the last second of the process's presents, or NaN when it isn't presenting.
     public double Read(int pid)
     {
         long now = Stopwatch.GetTimestamp(), f = Stopwatch.Frequency;
         lock (procs)
         {
-            foreach (var dead in procs.Where(kv => now - kv.Value.Last > 15 * f && kv.Value.SimStart.Count == 0).Select(kv => kv.Key).ToList()) procs.Remove(dead);
+            SweepDead(now, f);
             var p = Live(pid, now, f);
             if (p == null) return double.NaN;
             int src = Source(p, f);
@@ -1094,16 +1115,41 @@ class Sampler
         NetworkChange.NetworkAddressChanged += (s, e) => { nics = null; RefreshIp(); vpnAt = DateTime.MinValue; };
     }
 
-    void Init()
+    // Only when the registry didn't have it; kept apart so System.Management loads only if this actually runs.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    void CpuFromWmi()
     {
         try
         {
             using (var s = new ManagementObjectSearcher("SELECT Name, MaxClockSpeed FROM Win32_Processor"))
             using (var results = s.Get())
                 foreach (ManagementObject o in results)
-                    using (o) { maxMhz = Convert.ToDouble(o["MaxClockSpeed"]); cpuName = o["Name"].ToString().Trim(); break; }
+                    using (o)
+                    {
+                        if (maxMhz <= 0) maxMhz = Convert.ToDouble(o["MaxClockSpeed"]);
+                        if (string.IsNullOrEmpty(cpuName)) cpuName = (o["Name"]?.ToString() ?? "").Trim();
+                        break;
+                    }
         }
         catch { }
+    }
+
+    void Init()
+    {
+        // The registry has the CPU's name and rated clock. Reading them there keeps WMI's COM client
+        // (and System.Management) out of the process unless the Batteries stat needs them.
+        try
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                if (k != null)
+                {
+                    cpuName = (k.GetValue("ProcessorNameString") as string ?? "").Trim();
+                    var mhz = k.GetValue("~MHz");
+                    if (mhz is int) maxMhz = (int)mhz;
+                }
+        }
+        catch { }
+        if (string.IsNullOrEmpty(cpuName) || maxMhz <= 0) CpuFromWmi();
         try
         {
             if (LoadNvml() && nvmlInit_v2() == 0 && nvmlDeviceGetHandleByIndex_v2(0, out gpu) == 0)
@@ -1174,7 +1220,7 @@ class Sampler
                 sensors.ReadCpu(out s.CpuTemp, out s.CpuPower);
                 sensorStatus = !double.IsNaN(s.CpuTemp) ? ""
                     : Program.PawnIOInstalled ? "no temperature sensor reported for this CPU"
-                    : "the PawnIO driver isn't installed – get it from pawnio.eu";
+                    : "the PawnIO driver isn't installed – see Settings → General";
             }
             catch (Exception e) { sensorStatus = "read failed (" + e.Message + ")"; }
         }
@@ -2322,7 +2368,7 @@ static class Program
 
     // LibreHardwareMonitor reads CPU temperature and power through the PawnIO kernel driver.
     public static readonly bool PawnIOInstalled = CheckPawnIO();
-    static bool CheckPawnIO()
+    public static bool CheckPawnIO()
     {
         try { using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\PawnIO")) return k != null; }
         catch { return false; }
@@ -4059,7 +4105,7 @@ class StatsBar : Form
 
     void SyncWidget()
     {
-        if (widget != null && (!Cfg.WidgetShow || widget.Layer != Cfg.WidgetLayer)) { widget.Close(); widget.Dispose(); widget = null; }
+        if (widget != null && (!Cfg.WidgetShow || widget.Layer != Cfg.WidgetLayer)) { widget.Close(); widget.Dispose(); widget = null; if (!Cfg.WidgetShow) TrimSoon(1500); }
         if (Cfg.WidgetShow && widget == null) { widget = new WidgetForm(this); widget.Show(); }
     }
 
@@ -4084,7 +4130,7 @@ class StatsBar : Form
             BeginInvoke((Action)(() => NotifySettings("Overlay")));
         }
         bool show = KinetikSuite.OverlayPolicy.Show(Cfg.OverlayShow, Cfg.OverlayAuto, Watch.AutoOverlay);
-        if (overlay != null && !show) { overlay.Close(); overlay.Dispose(); overlay = null; }
+        if (overlay != null && !show) { overlay.Close(); overlay.Dispose(); overlay = null; TrimSoon(1500); }
         if (show && overlay == null) { overlay = new OverlayForm(this); overlay.Show(); }
     }
 
@@ -7461,6 +7507,41 @@ static class Updates
                 }));
             }
             catch { }
+        });
+    }
+
+    // Downloads the official PawnIO installer, checks its signature and runs it, waiting for it to close. It is saved in
+    // a new folder only administrators can write to, so nothing can swap it or plant a DLL beside it before it runs.
+    // Needs admin. done(error) runs on the UI thread.
+    public static void RunPawnIOSetup(Action<string> done, Control owner)
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string err = null, dir = null;
+            try
+            {
+                var setup = GetBytes(KinetikSuite.PawnIOSetup.Url, 20 << 20);
+                var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                var security = new System.Security.AccessControl.DirectorySecurity();
+                security.SetOwner(admins);
+                security.SetAccessRuleProtection(true, false);
+                foreach (var who in new[] { admins, system })
+                    security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(who, System.Security.AccessControl.FileSystemRights.FullControl,
+                        System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                        System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp", "KinetikStats-" + Guid.NewGuid().ToString("N"));
+                new DirectoryInfo(folder).Create(security);
+                dir = folder;
+                var path = Path.Combine(dir, "PawnIO_setup.exe");
+                File.WriteAllBytes(path, setup);
+                if (!KinetikSuite.PawnIOSetup.IsAuthentic(path)) throw new IOException("The download isn't signed by PawnIO's author, so it wasn't run.");
+                using (var p = Process.Start(new ProcessStartInfo(path) { UseShellExecute = false, WorkingDirectory = dir }))
+                    p?.WaitForExit();
+            }
+            catch (Exception e) { err = e.Message; }
+            finally { if (dir != null) try { Directory.Delete(dir, true); } catch (Exception e) { Program.Log(e); } }
+            try { owner.BeginInvoke((Action)(() => done(err))); } catch { }
         });
     }
 
@@ -13490,10 +13571,7 @@ class SettingsForm : Form
         if (!Program.IsAdmin)
             Add(Icons.Thermo, c.TempColor, "Run as administrator", "Required for an exact CPU temperature", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
         else if (!Program.PawnIOInstalled)
-            Add(Icons.Thermo, c.TempColor, "Install the PawnIO driver", "Required for an exact CPU temperature. Restart Kinetik Stats after installing.", Btn("Get PawnIO", (s, e) =>
-            {
-                try { Process.Start(new ProcessStartInfo("https://pawnio.eu") { UseShellExecute = true }); } catch { }
-            }, true));
+            Add(Icons.Thermo, c.TempColor, "Install the PawnIO driver", "Required for an exact CPU temperature. Downloads the official installer from GitHub.", Btn("Install PawnIO", (s, e) => InstallPawnIO((Control)s!), true));
         else
             Add(Icons.Thermo, c.TempColor, "Running as administrator", "CPU temperature and power are available", null);
 
@@ -13503,6 +13581,34 @@ class SettingsForm : Form
             if (MessageBox.Show(this, "Reset every setting to its default?", "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             c.ResetToDefaults(); Apply(); RefreshPage();
         }));
+    }
+
+    static bool installingPawnIO;
+
+    void InstallPawnIO(Control button)
+    {
+        if (installingPawnIO) return;
+        if (MessageBox.Show(this, "Download the official PawnIO installer from github.com/namazso/PawnIO.Setup (about 3 MB) and run it?\n\nPawnIO is a kernel driver by namazso, not part of Kinetik Stats.", "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        installingPawnIO = true;
+        button.Enabled = false;
+        Updates.RunPawnIOSetup(error =>
+        {
+            installingPawnIO = false;
+            button.Enabled = true;
+            if (error != null)
+            {
+                if (MessageBox.Show(this, "PawnIO couldn't be installed. " + error + "\n\nOpen pawnio.eu to get it yourself?", "Kinetik Stats", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                    try { Process.Start(new ProcessStartInfo("https://pawnio.eu") { UseShellExecute = true }); } catch (Exception ex) { Program.Log(ex); }
+            }
+            else if (!Program.CheckPawnIO()) MessageBox.Show(this, "PawnIO isn't installed. If you closed its installer, try again when you're ready.", "Kinetik Stats");
+            else if (MessageBox.Show(this, "PawnIO is installed. Restart Kinetik Stats now to use it?", "Kinetik Stats", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                try
+                {
+                    Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--restart") { UseShellExecute = false });
+                    Program.Quit();
+                }
+                catch (Exception ex) { MessageBox.Show(this, "Restart failed: " + ex.Message, "Kinetik Stats"); }
+        }, this);
     }
 }
 
