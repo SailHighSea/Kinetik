@@ -1716,6 +1716,84 @@ namespace KinetikSuite
         }
     }
 
+    // Frame rates come from a Windows event trace, which administrators and members of "Performance Log Users" may start.
+    public static class TraceAccess
+    {
+        public const string LogUsers = "S-1-5-32-559";
+        public const string Denied = "needs admin – right-click → Restart as administrator";
+        // What to show when the trace wouldn't start (5 = access denied).
+        public static string StartError(int error) { return error == 5 ? Denied : "couldn't start (error " + error + ")"; }
+    }
+
+    // Where updates come from, and how this build names itself.
+    public static class AppRepo
+    {
+        public const string Web = "https://github.com/SailHighSea/Kinetik";
+        public const string Api = "https://api.github.com/repos/SailHighSea/Kinetik/releases?per_page=100";
+        // A numbered test build ("KinetikStats-b027.exe") also shows its number: "5.0.4 (b027)".
+        public static string VersionLabel(string version, string exeName)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(exeName ?? "", @"-(b\d+)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return m.Success ? version + " (" + m.Groups[1].Value.ToLowerInvariant() + ")" : version;
+        }
+    }
+
+    // The app's icon, a chip with a bolt, on a 128-unit grid. The exe's icon (make-icon.ps1) and the tray share it.
+    public static class ChipIcon
+    {
+        public static readonly System.Drawing.Color Orange = System.Drawing.Color.FromArgb(255, 106, 43);
+        public static readonly System.Drawing.Color Graphite = System.Drawing.Color.FromArgb(28, 28, 32);
+
+        // tileFrom/tileTo transparent means no tile (the chip then fills the space). boltScale grows the bolt for the animation.
+        public static System.Drawing.Bitmap Draw(int size, System.Drawing.Color tileFrom, System.Drawing.Color tileTo,
+            System.Drawing.Color chip, System.Drawing.Color bolt, float boltScale)
+        {
+            var bmp = new System.Drawing.Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.Clear(System.Drawing.Color.Transparent);
+                g.ScaleTransform(size / 128f, size / 128f);
+                bool tile = tileFrom.A != 0;
+                if (tile)
+                    using (var path = Round(4, 4, 120, 26))
+                    using (var fill = new System.Drawing.Drawing2D.LinearGradientBrush(new System.Drawing.RectangleF(0, 0, 128, 128), tileFrom, tileTo, 45f))
+                    {
+                        g.FillPath(fill, path);
+                        if (tileFrom.ToArgb() == Graphite.ToArgb())
+                            using (var edge = new System.Drawing.Pen(System.Drawing.Color.FromArgb(53, 53, 60), 4)) g.DrawPath(edge, path);
+                    }
+                else { g.TranslateTransform(64, 64); g.ScaleTransform(1.24f, 1.24f); g.TranslateTransform(-64, -64); }
+                using (var pen = new System.Drawing.Pen(chip, 8))
+                {
+                    pen.StartCap = pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                    foreach (float v in new[] { 50f, 78f })
+                    {
+                        g.DrawLine(pen, v, 18, v, 32); g.DrawLine(pen, v, 96, v, 110);
+                        g.DrawLine(pen, 18, v, 32, v); g.DrawLine(pen, 96, v, 110, v);
+                    }
+                    using (var body = Round(32, 32, 64, 12)) g.DrawPath(pen, body);
+                }
+                g.TranslateTransform(64, 64); g.ScaleTransform(boltScale, boltScale); g.TranslateTransform(-64, -64);
+                using (var br = new System.Drawing.SolidBrush(bolt))
+                    g.FillPolygon(br, new[] { new System.Drawing.PointF(70, 43), new System.Drawing.PointF(49, 68), new System.Drawing.PointF(62, 68),
+                        new System.Drawing.PointF(58, 85), new System.Drawing.PointF(79, 60), new System.Drawing.PointF(66, 60) });
+            }
+            return bmp;
+        }
+
+        static System.Drawing.Drawing2D.GraphicsPath Round(float x, float y, float side, float radius)
+        {
+            var path = new System.Drawing.Drawing2D.GraphicsPath();
+            float d = radius * 2, far = side - d;
+            path.AddArc(x, y, d, d, 180, 90); path.AddArc(x + far, y, d, d, 270, 90);
+            path.AddArc(x + far, y + far, d, d, 0, 90); path.AddArc(x, y + far, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
     // Single frames from present times in clock ticks.
     public static class FrameLog
     {

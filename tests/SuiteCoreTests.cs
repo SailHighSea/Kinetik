@@ -156,6 +156,13 @@ partial class SuiteCoreTests
             Check(string.Join(",", FrameGraphMath.Rates(new long[] { 0, 100, 500 }, 1000, 5, 10).Select(r => r.ToString(System.Globalization.CultureInfo.InvariantCulture))) == "10,2.5,2.5,2.5,2.5", "a long frame shows as a drop for as long as it lasts");
             Check(FrameGraphMath.Rates(null, 1000, 3, 10).All(double.IsNaN) && FrameGraphMath.Rates(new long[] { 5 }, 1000, 2, 10).All(double.IsNaN), "no frames give an empty history");
             Check(FrameGraphMath.Ceiling(new[] { 30.0 }) == 40 && FrameGraphMath.Ceiling(new[] { double.NaN, 59.8 }) == 80 && FrameGraphMath.Ceiling(new[] { 144.0 }) == 240 && FrameGraphMath.Ceiling(null) == 40 && FrameGraphMath.Ceiling(new[] { 1000.0 }) == 1280, "graph scale follows the game's frame rate");
+            Check(TraceAccess.StartError(5) == TraceAccess.Denied && TraceAccess.StartError(1450) == "couldn't start (error 1450)", "a refused trace asks for admin, other failures show their code");
+            Check(AppRepo.VersionLabel("5.0.4", "KinetikStats-b027.exe") == "5.0.4 (b027)" && AppRepo.VersionLabel("5.0.4-dev.3", "KinetikStats.exe") == "5.0.4-dev.3" && AppRepo.VersionLabel("5.0.4", null) == "5.0.4", "a numbered test build shows its build number");
+            Check(AppRepo.Api.Contains("/SailHighSea/Kinetik/") && AppRepo.Web.EndsWith("/SailHighSea/Kinetik"), "updates come from this repository");
+            using (var icon = ChipIcon.Draw(128, ChipIcon.Graphite, ChipIcon.Graphite, ChipIcon.Orange, System.Drawing.Color.White, 1f))
+            using (var bare = ChipIcon.Draw(16, System.Drawing.Color.Transparent, System.Drawing.Color.Transparent, ChipIcon.Orange, ChipIcon.Orange, 1f))
+                Check(icon.GetPixel(0, 0).A == 0 && icon.GetPixel(32, 64).ToArgb() == ChipIcon.Orange.ToArgb() && icon.GetPixel(64, 64).ToArgb() == System.Drawing.Color.White.ToArgb()
+                    && icon.GetPixel(20, 20).ToArgb() == ChipIcon.Graphite.ToArgb() && bare.GetPixel(0, 0).A == 0 && bare.GetPixel(8, 8).A > 0, "the icon is an orange chip with a bolt, with or without its tile");
             var gpu = new GpuBusy(10000);
             var two = new[] { new KeyValuePair<long, double>(100, 100), new KeyValuePair<long, double>(200, 100) };
             Check(gpu.PerFrame(7, two, 1000).Length == 0, "no graphics jobs means no GPU busy figure");

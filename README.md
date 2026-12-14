@@ -60,7 +60,7 @@ Each one can be turned on or off. There are 44 in total.
 | System | Running processes, uptime, time, date |
 | Batteries | Laptop battery % (with a + while charging), laptop battery time left, and Bluetooth headphones, mice, keyboards and controllers (each with an icon for its device type) |
 
-\* These need the app to run as administrator ([see below](#cpu-temperature)). CPU power also works without admin on most PCs. Base FPS and render latency come from NVIDIA Reflex, which every DLSS frame generation game has.
+\* These need the app to run as administrator ([see below](#cpu-temperature)). CPU power also works without admin on most PCs. Base FPS and render latency come from NVIDIA Reflex, which every DLSS frame generation game has. The FPS readings also work without admin for accounts in Windows' **Performance Log Users** group.
 
 ### Customisation
 
@@ -143,7 +143,7 @@ The same overlay with icons instead of text labels:
 
 Turn it on from the bar's right-click menu (**Game overlay**), in **Settings → Overlay**, or with **Ctrl+Shift+F10**, which also works from inside a game.
 
-- **FPS counter:** shows the frame rate of whichever app is in front. It counts the frames Windows' graphics system reports, the same way PresentMon does, so it works with DirectX 9–12, OpenGL and Vulkan games without hooking into them. It needs Kinetik Stats to run as administrator.
+- **FPS counter:** shows the frame rate of whichever app is in front. It counts the frames Windows' graphics system reports, the same way PresentMon does, so it works with DirectX 9–12, OpenGL and Vulkan games without hooking into them. It needs Kinetik Stats to run as administrator, or your account to be in Windows' **Performance Log Users** group.
 - **Its own contents:** choose which stats to show and drag them into any order, with optional dividers. The FPS counter can also go on the bar or the widget.
 - **Your look:** text labels (`CPU`, `GPU`, `FPS`…) or icons, size, and background opacity. Text has a soft shadow so it stays readable over bright scenes.
 - **Moving it:** drag it anywhere. It snaps to the screen's edges and top centre. **Lock position** makes it click-through, so your clicks go to the game. Unlock it from the bar's right-click menu.
@@ -281,7 +281,7 @@ Without these, Kinetik Stats falls back to what Windows provides itself:
 
 Hover over the bar to see what's missing if the temperature shows `--°C`.
 
-The **FPS counter**, its lows, frame times and latency, game detection, the top network app, and drive and RAM temperatures also need administrator rights. The gaming stats come from Windows' graphics event tracing, the same data PresentMon uses.
+The **FPS counter**, its lows, frame times and latency, game detection, the top network app, and drive and RAM temperatures also need administrator rights (the FPS counter and what is built on it also work for members of the **Performance Log Users** group). The gaming stats come from Windows' graphics event tracing, the same data PresentMon uses.
 
 While Base FPS or render latency is shown, games with NVIDIA Reflex measure their own latency a few times a second, as they do with NVIDIA FrameView.
 

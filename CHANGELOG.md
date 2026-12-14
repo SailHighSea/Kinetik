@@ -1,6 +1,10 @@
 # Changelog
 
 ## [Unreleased]
+- New icon: an orange chip with a bolt on graphite, for the app, tray, taskbar and desktop shortcut. The tray colour choices remain.
+- Updates: "Check for updates" now looks at SailHighSea/Kinetik releases, and says so when there is no full release yet.
+- Test builds show their build number after the version, for example "5.0.4 (b027)".
+- FPS counter: no longer refuses to start without admin. It also works for accounts in Windows' "Performance Log Users" group, as do the overlay features that depend on it. CPU temperature and power still need admin.
 - Overlay: position presets (top or bottom, left, centre or right) that stay put as the overlay changes size; dragging leaves the preset. They replace the "Reset position" button.
 - Benchmarks: a second "… frames.csv" file records every frame time while recording.
 - Overlay: optional "CPU busy line" in "Analysis", with CPU wait, split the way Intel's PresentMon does it (DirectX games). Both are also columns in the per-frame log.

@@ -678,7 +678,7 @@ class HwSensors
 
 // Frame rate of the foreground app, counted from the graphics stack's own ETW events (the ones PresentMon uses):
 // DXGI and D3D9 "Present" calls for DirectX 9–12 games, and the kernel's present events for OpenGL and Vulkan.
-// A real-time trace session needs admin. It only runs while the FPS stat is shown.
+// A real-time trace session needs admin, or an account in "Performance Log Users". It only runs while the FPS stat is shown.
 // The base frame rate (before DLSS / FSR frame generation adds frames) comes from NVIDIA Reflex's PC Latency Stats
 // markers, which Reflex games send for every frame they simulate. While anyone listens to those, Reflex games also
 // ping themselves a few times a second to measure latency (as with NVIDIA FrameView), so that provider is only
@@ -754,7 +754,7 @@ class FpsMeter
         {
             int err = StartTraceW(out session, SessionName, p);
             if (err == 183) { StopSession(); err = StartTraceW(out session, SessionName, p); } // left over from a crash
-            if (err != 0) { session = 0; Error = err == 5 ? "needs admin" : "couldn't start (error " + err + ")"; return false; }
+            if (err != 0) { session = 0; Error = KinetikSuite.TraceAccess.StartError(err); return false; }
         }
         finally { Marshal.FreeHGlobal(p); }
         if (!exitHooked) { exitHooked = true; AppDomain.CurrentDomain.ProcessExit += (s, e) => Stop(); } // the session would otherwise outlive Kinetik
@@ -1525,7 +1525,6 @@ class Sampler
             fpsError = null;
             return;
         }
-        if (!Program.IsAdmin) { s.FpsStatus = "needs admin – right-click → Restart as administrator"; return; }
         if (fpsMeter == null && fpsError == null)
         {
             var m = new FpsMeter();
@@ -2503,6 +2502,8 @@ static class Program
     public static readonly bool IsAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 
     // LibreHardwareMonitor reads CPU temperature and power through the PawnIO kernel driver.
+    // Whether the FPS counter can be expected to work: Windows decides when it starts.
+    public static readonly bool CanTrace = IsAdmin || new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(new SecurityIdentifier(KinetikSuite.TraceAccess.LogUsers));
     public static readonly bool PawnIOInstalled = CheckPawnIO();
     public static bool CheckPawnIO()
     {
@@ -4621,7 +4622,7 @@ class GameWatch
         }
         rows = 0; recFpsSum = 0; recFpsCount = 0;
         c.Recording = true;
-        bar.Notify("Recording benchmark", (c.BenchHotkey ? "Press Ctrl+Shift+F11 again to stop." : "Use the Kinetik Stats menu to stop.") + (Program.IsAdmin ? "" : " FPS needs admin."), null);
+        bar.Notify("Recording benchmark", (c.BenchHotkey ? "Press Ctrl+Shift+F11 again to stop." : "Use the Kinetik Stats menu to stop.") + (Program.CanTrace ? "" : " FPS needs admin."), null);
     }
 
     void Record(Snapshot s)
@@ -5653,7 +5654,7 @@ static class Dash
             case "GpuVram": return s.HasGpu && s.VramTotal > 0 ? s.VramUsed.ToString("0.0") + " / " + s.VramTotal.ToString("0") + " GB" : null;
             case "DiskFree": return s.FreeGb >= 0 ? StatsBar.SizeGb(s.FreeGb) + (s.FreeName != "" ? " (" + s.FreeName + ")" : "") : null;
             case "Uptime": return StatsBar.Duration(s.Uptime);
-            case "FpsNote": return !double.IsNaN(s.Fps) ? null : Program.IsAdmin ? "No game in front" : "Needs admin";
+            case "FpsNote": return !double.IsNaN(s.Fps) ? null : Program.CanTrace ? "No game in front" : "Needs admin";
             case "Clock": return DateTime.Now.ToString("t", CultureInfo.CurrentCulture);
             case "Date": return DateTime.Now.ToString("ddd d MMM", CultureInfo.CurrentCulture);
             case "PublicIp": return string.IsNullOrEmpty(s.PublicIp) ? null : s.PublicIp;
@@ -7485,9 +7486,8 @@ static class ScreenTime
 // opens the release page in the browser, where the user downloads it themselves.
 static class Updates
 {
-    const string Repo = "https://api.github.com/repos/WastedDesigner/Kinetik/releases";
-    const string Page = "https://github.com/WastedDesigner/Kinetik/releases/latest";
-    const string Downloads = "https://github.com/WastedDesigner/Kinetik/releases/download/";
+    const string Page = KinetikSuite.AppRepo.Web + "/releases"; // not /latest, which 404s while there are only test versions
+    const string Downloads = KinetikSuite.AppRepo.Web + "/releases/download/";
 
     public class Release
     {
@@ -7587,10 +7587,9 @@ static class Updates
             Release best = null; string err = null;
             try
             {
-                var body = Get(beta ? Repo + "?per_page=15" : Repo + "/latest", 4 << 20, "application/vnd.github+json");
+                var body = Get(KinetikSuite.AppRepo.Api, 4 << 20, "application/vnd.github+json");
                 using var doc = System.Text.Json.JsonDocument.Parse(body);
-                var list = beta ? doc.RootElement.EnumerateArray().ToArray() : new[] { doc.RootElement };
-                foreach (var d in list)
+                foreach (var d in doc.RootElement.EnumerateArray())
                 {
                     if (Bool(d, "draft")) continue;
                     if (!beta && Bool(d, "prerelease")) continue;
@@ -7609,7 +7608,7 @@ static class Updates
                         }
                     if (best == null || Compare(r.Version, r.Suffix, best.Version, best.Suffix) > 0) best = r;
                 }
-                if (best == null) throw new FormatException("No releases found");
+                if (best == null) throw new FormatException(beta ? "No releases found" : "No full release yet (turn on Include test versions)");
             }
             catch (Exception e) { err = e.Message; }
             try { owner.BeginInvoke((Action)(() => done(best, err))); } catch { }
@@ -7721,7 +7720,7 @@ static class Updates
 
     public static void OpenUrl(string url)
     {
-        if (!url.StartsWith("https://github.com/WastedDesigner/Kinetik/")) url = Page;
+        if (!url.StartsWith(KinetikSuite.AppRepo.Web + "/")) url = Page;
         try { Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + url + "\"")); }
         catch { }
     }
@@ -7803,8 +7802,8 @@ static class Profiles
 }
 
 // ======================================================================= Tray icon artwork
-// Kinetik's tray and taskbar icon: a chip with a heartbeat trace on a choice of backgrounds, drawn at the exact size needed.
-// The trace scrolls faster with CPU load; it repeats every cycle, so a handful of cached frames makes a seamless loop.
+// Kinetik's tray and taskbar icon: a chip with a bolt on a choice of backgrounds, drawn at the exact size needed.
+// The bolt pulses faster with CPU load; it repeats every cycle, so a handful of cached frames makes a seamless loop.
 static class TrayIconArt
 {
     public const int Frames = 8;
@@ -7813,7 +7812,7 @@ static class TrayIconArt
     // Name → top-left and bottom-right gradient colours; a transparent pair means no tile.
     public static readonly KeyValuePair<string, Color[]>[] Styles =
     {
-        S("Electric blue chip (default)", 0, 0, 0, 0, 0, 0, 0, 0),
+        S("Graphite and orange (default)", 255, 28, 28, 32, 255, 28, 28, 32),
         S("Violet to cyan", 255, 108, 76, 255, 255, 0, 198, 255),
         S("Ocean blue", 255, 30, 90, 230, 255, 0, 170, 255),
         S("Emerald", 255, 0, 150, 90, 255, 60, 220, 140),
@@ -7843,60 +7842,18 @@ static class TrayIconArt
         return ic;
     }
 
-    // One animation loop is Period "degrees" (the callers' phase); the heartbeat trace scrolls one full cycle per loop.
+    // One animation loop is Period "degrees" (the callers' phase); the bolt grows and settles once per loop.
     public const float Period = 120f;
 
-    // The chip with a heartbeat trace (electric blue, no tile) or a white chip on a colour tile. Same drawing as the
-    // Kinetik icon; only the trace moves.
+    // Only the bolt moves. Orange chip on the default tile and with no tile; white (dark on the light tile) on colour tiles.
     public static Bitmap Draw(int style, int size, float angle)
     {
         var st = Styles[style].Value;
-        bool none = st[0].A == 0, light = st[0].GetBrightness() > 0.8f;
-        int s = Math.Max(16, size);
-        var bmp = new Bitmap(s, s, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.Clear(Color.Transparent);
-            float m = Math.Max(0.5f, s * 0.03f);
-            if (!none)
-                using (var tile = Icons.Round(new RectangleF(m, m, s - 2 * m, s - 2 * m), s * 0.23f))
-                using (var grad = new LinearGradientBrush(new RectangleF(0, 0, s, s), st[0], st[1], 45f))
-                    g.FillPath(grad, tile);
-            float k = (none ? 1f : 0.66f) * s / 100f, c = s / 2f;
-            Func<float, float> X = v => c + (v - 64) * k, Y = v => c + (v - 61) * k;
-            Color pin = none ? Color.FromArgb(47, 107, 255) : light ? Color.FromArgb(40, 40, 50) : Color.White;
-            Color pulse = light && !none ? Color.FromArgb(40, 40, 50) : Color.White;
-            using (var pen = new Pen(pin, 7 * k) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                foreach (float v in new[] { 42f, 64f, 86f })
-                {
-                    g.DrawLine(pen, X(v), Y(17), X(v), Y(28)); g.DrawLine(pen, X(v), Y(94), X(v), Y(105));
-                    g.DrawLine(pen, X(17), Y(v - 3), X(28), Y(v - 3)); g.DrawLine(pen, X(100), Y(v - 3), X(111), Y(v - 3));
-                }
-            var body = new RectangleF(X(25), Y(22), 78 * k, 78 * k);
-            var inner = new RectangleF(X(35), Y(32), 58 * k, 58 * k);
-            using (var bp = Icons.Round(body, 19 * k))
-            using (var bb = new LinearGradientBrush(body, none ? Color.FromArgb(58, 160, 255) : pin, none ? Color.FromArgb(24, 66, 225) : pin, 45f))
-                g.FillPath(bb, bp);
-            using (var ip = Icons.Round(inner, 12 * k))
-            {
-                using (var ib = new LinearGradientBrush(inner, none ? Color.FromArgb(31, 92, 240) : st[0], none ? Color.FromArgb(18, 59, 184) : st[1], 60f))
-                    g.FillPath(ib, ip);
-                g.SetClip(ip);
-                float shift = angle / Period * 58f;
-                var pts = new List<PointF>();
-                var shape = new[] { new[] { 0f, 0 }, new[] { 12f, 0 }, new[] { 18f, -20 }, new[] { 28f, 18 }, new[] { 34f, 0 }, new[] { 58f, 0 } };
-                for (int rep = -1; rep <= 1; rep++)
-                    foreach (var q in shape) pts.Add(new PointF(X(35 + rep * 58 + shift + q[0]), Y(61 + q[1])));
-                using (var pp = new Pen(pulse, 6.5f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                    g.DrawLines(pp, pts.ToArray());
-                g.ResetClip();
-            }
-        }
-        return bmp;
+        bool none = st[0].A == 0, orange = none || style == 0, light = !none && st[0].GetBrightness() > 0.8f;
+        var ink = light ? Color.FromArgb(40, 40, 50) : Color.White;
+        float pulse = 1f + 0.22f * (float)Math.Sin(Math.PI * (angle % Period) / Period);
+        return KinetikSuite.ChipIcon.Draw(Math.Max(16, size), st[0], st[1], orange ? KinetikSuite.ChipIcon.Orange : ink, none ? KinetikSuite.ChipIcon.Orange : ink, pulse);
     }
-
-    static Color Mix(Color a, Color b) { return Color.FromArgb(255, (a.R + b.R) / 2, (a.G + b.G) / 2, (a.B + b.B) / 2); }
 }
 
 // ======================================================================= Taskbar button
@@ -7967,7 +7924,7 @@ static class Shortcuts
         var dir = Program.DataPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KinetikStats"), "Icons");
         Directory.CreateDirectory(dir);
         if ((new DirectoryInfo(dir).Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Icon folder is redirected");
-        var path = Path.Combine(dir, "icon-" + style + ".v2.ico");
+        var path = Path.Combine(dir, "icon-" + style + ".v3.ico");
         if (File.Exists(path)) return path;
         // Classic 32-bit bitmap entries for the small sizes (Explorer won't reliably show PNG ones), PNG for 256.
         var sizes = new[] { 16, 24, 32, 48, 64, 128, 256 };
@@ -13086,12 +13043,12 @@ class SettingsForm : Form
         Stat("GpuClock", "Core clock in MHz");
         Stat("GpuFan", "Percent, or RPM when that's all the card reports");
         Stat("GpuVram"); Stat("GpuVramPct"); Stat("GpuPower");
-        Stat("Fps", Program.IsAdmin ? "Frame rate of the app in front, including generated frames (DirectX, OpenGL and Vulkan)" : "Needs admin – see General → Run as administrator");
-        Stat("BaseFps", Program.IsAdmin ? "Frames the game renders itself, before DLSS / FSR frame generation. Games with NVIDIA Reflex." : "Needs admin – see General → Run as administrator");
-        Stat("FpsLow", Program.IsAdmin ? "The frame rate 99% of frames beat over the last 10 seconds. Shows stutter that averages hide." : "Needs admin");
-        Stat("FpsLow01", Program.IsAdmin ? "The same for 99.9% of frames: the worst hitches" : "Needs admin");
-        Stat("FrameTime", Program.IsAdmin ? "Time per frame, with a graph of the last 3 seconds. Spikes are stutters." : "Needs admin");
-        Stat("Latency", Program.IsAdmin ? "Time from the game starting a frame to presenting it. Games with NVIDIA Reflex." : "Needs admin");
+        Stat("Fps", Program.CanTrace ? "Frame rate of the app in front, including generated frames (DirectX, OpenGL and Vulkan)" : "Needs admin – see General → Run as administrator");
+        Stat("BaseFps", Program.CanTrace ? "Frames the game renders itself, before DLSS / FSR frame generation. Games with NVIDIA Reflex." : "Needs admin – see General → Run as administrator");
+        Stat("FpsLow", Program.CanTrace ? "The frame rate 99% of frames beat over the last 10 seconds. Shows stutter that averages hide." : "Needs admin");
+        Stat("FpsLow01", Program.CanTrace ? "The same for 99.9% of frames: the worst hitches" : "Needs admin");
+        Stat("FrameTime", Program.CanTrace ? "Time per frame, with a graph of the last 3 seconds. Spikes are stutters." : "Needs admin");
+        Stat("Latency", Program.CanTrace ? "Time from the game starting a frame to presenting it. Games with NVIDIA Reflex." : "Needs admin");
 
         Header("Storage");
         Stat("Disk", "How busy the drives are");
@@ -13281,7 +13238,7 @@ class SettingsForm : Form
         ColourRow(Icons.Palette, "Pill colour", "PillColor");
     }
 
-    static string VersionText { get { return Updates.Current; } }
+    static string VersionText { get { return KinetikSuite.AppRepo.VersionLabel(Updates.Current, Path.GetFileName(Application.ExecutablePath)); } }
 
     // The app icon's frames are PNG-compressed, which Icon.ToBitmap garbles, so decode the PNG frame directly.
     static Bitmap LoadLogo(int size)
@@ -13848,10 +13805,10 @@ class SettingsForm : Form
 
         Header("Game overlay");
         Switch(Icons.Gamepad, Theme.Accent, "Show game overlay", "OverlayShow", "Always on. Turns off when \"Show automatically in games\" is on.");
-        Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears only while a fullscreen or borderless game (or one of Your games) is in front, and hides when you leave it. The hotkey hides or shows it for that game. Needs admin, except for Your games.");
-        Switch(Icons.Monitor, Theme.Accent, "Move to the game's monitor", "OverlayFollow", "Jumps to the same spot on whichever monitor the game is on, and back afterwards. Needs admin.");
+        Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears only while a fullscreen or borderless game (or one of Your games) is in front, and hides when you leave it. The hotkey hides or shows it for that game. Needs the FPS counter, except for Your games.");
+        Switch(Icons.Monitor, Theme.Accent, "Move to the game's monitor", "OverlayFollow", "Jumps to the same spot on whichever monitor the game is on, and back afterwards. Needs the FPS counter.");
         Switch(Icons.Monitor, Theme.Accent, "Keep inside the game window", "OverlayInWindow", "In a windowed game it sits inside the window, scales with it and follows it.");
-        Switch(Icons.Gamepad, Theme.Accent, "Close with the game", "OverlayCloseWithGame", "Turns the overlay off when the game it was showing for closes. Needs admin.");
+        Switch(Icons.Gamepad, Theme.Accent, "Close with the game", "OverlayCloseWithGame", "Turns the overlay off when the game it was showing for closes. Needs the FPS counter.");
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F10", "OverlayHotkey", "Shows or hides the overlay from inside a game");
         Switch(Icons.Mouse, Theme.Accent, "Lock position (click-through)", "OverlayLocked", "Clicks go to the game. Unlock it from the taskbar bar's menu.");
         Add(Icons.Monitor, Theme.Accent, "Position", "Or drag it while unlocked",
@@ -13868,7 +13825,7 @@ class SettingsForm : Form
             Switch(Icons.Chip, Theme.Accent, "CPU busy line", "OverlayCpuBusy", "CPU work between frames, and the wait to hand one over. DirectX only.");
         if (c.OverlayLayout == 3)
             Switch(Icons.Chip, Theme.Accent, "CPU and GPU box", "OverlayAnalysisStats", "Top left: the CPU, GPU and RAM stats switched on under Contents");
-        if (!Program.IsAdmin)
+        if (!Program.CanTrace)
             Add(Icons.Monitor, c.GpuColor, "FPS counter needs admin", "Frame rates are read from Windows' graphics events", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
 
         Header("Your games");
@@ -13911,7 +13868,7 @@ class SettingsForm : Form
         }
 
         Header("Sessions and benchmarks");
-        Switch(Icons.List, Theme.Accent, "Session summary", "SessionSummary", "When a game closes: play time, average FPS, 1% low and peak temperatures, saved to a log. Needs admin.");
+        Switch(Icons.List, Theme.Accent, "Session summary", "SessionSummary", "When a game closes: play time, average FPS, 1% low and peak temperatures, saved to a log. Needs the FPS counter.");
         Add(Icons.List, Theme.Accent, "Session log", "Documents\\Kinetik Stats\\Sessions.csv: one line per game session of a minute or more", Btn("Open folder", (s, e) => { Directory.CreateDirectory(GameWatch.DataDir); GameWatch.OpenFolder(GameWatch.DataDir); }));
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F11", "BenchHotkey", "Starts and stops recording a benchmark: every stat, each update, to a CSV file");
         Add(Icons.Pulse, Theme.Accent, "Benchmarks", "Saved in Documents\\Kinetik Stats\\Benchmarks", Btn("Open folder", (s, e) => { Directory.CreateDirectory(GameWatch.BenchDir); GameWatch.OpenFolder(GameWatch.BenchDir); }));
@@ -14098,7 +14055,7 @@ class SettingsForm : Form
         Switch(Icons.Monitor, Theme.Accent, "Hide in fullscreen apps", "HideFullscreen", "Games, videos, presentations and full-screen windows (F11)");
         Switch(Icons.Monitor, Theme.Accent, "Show on all taskbars", "AllTaskbars", "A copy of the bar on every monitor's taskbar, left of its clock");
         Switch(Icons.Grid, Theme.Accent, "Show tray icon", "TrayIcon", "Click it for Settings, right-click for the menu");
-        Switch(Icons.Fan, Theme.Accent, "Animated icon", "TrayAnimate", "The chip logo in the tray and taskbar pulses faster the busier your CPU is");
+        Switch(Icons.Fan, Theme.Accent, "Animated icon", "TrayAnimate", "The bolt in the tray and taskbar icon pulses faster the busier your CPU is");
         Switch(Icons.Monitor, Theme.Accent, "Show on the taskbar", "TaskbarButton", "A taskbar button like other running apps. Click it for Settings.");
         var lnk = new Toggle { On = File.Exists(Shortcuts.DesktopPath) };
         lnk.Changed += (s, e) => { if (lnk.On) Shortcuts.CreateDesktop(c.TrayStyle); else Shortcuts.RemoveDesktop(); lnk.On = File.Exists(Shortcuts.DesktopPath); };
