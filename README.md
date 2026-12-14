@@ -2,9 +2,9 @@
 
 ![Kinetik Stats: the taskbar bar, game overlay, desktop widget and Settings window](screenshots/social-preview.png)
 
-[![Latest release](https://img.shields.io/github/v/release/WastedDesigner/Kinetik?label=download)](../../releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/WastedDesigner/Kinetik/total)](../../releases)
-[![License: GPL v3](https://img.shields.io/github/license/WastedDesigner/Kinetik)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/SailHighSea/Kinetik?label=download)](../../releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/SailHighSea/Kinetik/total)](../../releases)
+[![License: GPL v3](https://img.shields.io/github/license/SailHighSea/Kinetik)](LICENSE)
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
 
 **Kinetik Stats** is a free, open-source system monitor for the Windows 11 and Windows 10 taskbar, with a game overlay and an FPS counter. It shows live **CPU and GPU temperature, usage, clock speed and power draw**, **RAM**, **network upload and download speed**, **ping**, **disk activity**, and **Bluetooth headphone and controller battery levels**, right next to the system tray.
@@ -118,7 +118,7 @@ Everything about the widget is set on the **Widget** page in Settings:
 - **Hover graphs:** hover over any stat on the bar for its last minute as a graph, its minimum, average and maximum, and the processes using the most CPU, memory, GPU, disk or network
 - **Every monitor:** optionally put the bar on each monitor's taskbar
 - **Profiles:** save setups such as Gaming and Work and switch between them from the right-click menu, or back up every setting to a file
-- **Updates install themselves:** **Settings → About → Check for updates** downloads the new version, checks it against the checksum in the release notes, and restarts Kinetik Stats
+- **Updates:** Settings tells you when a newer version is out (under the navigation, with a dot on **About**). **Install** downloads it, checks it against the checksum in the release notes, replaces the copy you are running (portable copies in their own folder) and restarts
 - Optional run at startup. When it's running as admin, it's set up as an elevated scheduled task that runs a protected copy in `C:\Program Files\KinetikStats`, so there's no UAC prompt at login.
 - Update interval from 0.5 to 5 seconds
 - Shift the bar left if it overlaps other taskbar icons
@@ -153,6 +153,7 @@ Turn it on from the bar's right-click menu (**Game overlay**), in **Settings →
 - **Shows itself in games:** with **Show automatically in games** on, it appears only while a fullscreen or borderless game is in front and hides when you leave (this replaces the always-on **Show game overlay** switch). For a game that runs in a window, add it under **Your games** on the Overlay page (pick it from the running apps, or type its process name): it then counts as a game at any window size, without admin rights. With **Keep inside the game window** on (the default), the overlay sits inside a windowed game, keeps the same corner or centre, shrinks with the window (wrapping onto more rows when it gets small), follows it as it moves and hides as soon as you switch away. Ctrl+Shift+F10 then hides or shows it for that game. With several monitors it **moves to the game's monitor**, and it **closes with the game**. If it appears for something that isn't a game (a video player, say), right-click the overlay and choose **Never show in …**; manage that list under **Apps the overlay ignores** on the Overlay page.
 - **Session summaries:** when a game closes, a notification shows how long you played, the average FPS, the 1% low and the peak GPU temperature. Each session is saved to `Documents\Kinetik Stats\Sessions.csv`.
 - **Benchmarks:** **Ctrl+Shift+F11** records every stat, each update, to a CSV file in `Documents\Kinetik Stats\Benchmarks`, for comparing settings or drivers, and every single frame time to a second file ending in `frames.csv`.
+- **Benchmark report:** **Settings → Overlay → Sessions and benchmarks → Open report** shows a recording's average, 1% and 0.1% lows, whether the graphics card or the processor limited it, a frame-rate graph, a frame-time histogram and temperatures. **Compare with…** puts two recordings side by side. The verdict is a guide: GPU busy is an estimate, and a frame limiter inside the game can look like a processor limit. It also finds **stutters** (frames taking at least twice as long as those around them), marks them on the graph and lists the worst with what else was happening, such as a busy processor, a falling clock or a jump in RAM. These are hints, not proof of the cause. A **throttling** check lists stretches where the frame rate fell while a chip was very hot or slowed at its highest power. **Game history** graphs each game's average and 1% low from session to session, with graphics driver changes from the Timeline marked.
 
 - **Position and layout:** pick one of six preset spots (top or bottom; left, centre or right), which also work inside a windowed game, or drag the overlay anywhere. **Layout** is a one-line **Strip**, a **Grouped** panel (FPS in large figures, then CPU, GPU and RAM with their usage and temperature), or a **List** panel with one named stat per line. Panels use text names, hide readings with no value yet, and keep a background of at least 85%. **Analysis** lays graphs over the game: a large frame rate along the top (**FPS figure**: left, centre or right), a 10-second frame-rate graph along the bottom and a 3-second frame-time box, with an optional **CPU and GPU box** top left. A **GPU busy line (estimate)** switch adds how long the graphics card works on each frame; it can read high, so treat it as a guide. A **CPU busy line** switch adds the CPU's time between frames (dashed) and how long it waited to hand each one over, for DirectX games. It is always click-through (change it from Settings or the taskbar bar), ignores the position presets and needs admin.
 
@@ -222,7 +223,7 @@ Kinetik Stats can tell you when something needs attention, using Windows' own no
 
 It's portable, with no installer: one exe, with the LibreHardwareMonitor library that reads CPU temperature and AMD / Intel GPUs built in. (If you turn on Run at startup as administrator, Kinetik Stats copies itself to `C:\Program Files\KinetikStats`, so the elevated startup task runs a copy only admins can change.) Settings are saved in the registry at `HKCU\Software\KinetikStats`.
 
-**Updating:** from v3.0.0 on, use **Settings → About → Check for updates**, which installs the new version for you. Or right-click the bar, choose **Exit**, extract the new zip over your old folder (replacing `KinetikStats.exe`) and run it again. Your settings carry over. The `lib` folder earlier versions needed can be deleted.
+**Updating:** when a newer version is out, Settings says so; **Settings → About → Install** downloads it, replaces the exe you are running and restarts. Or right-click the bar, choose **Exit**, extract the new zip over your old folder (replacing `KinetikStats.exe`) and run it again. Your settings carry over. The `lib` folder earlier versions needed can be deleted.
 
 Windows SmartScreen may warn you because the exe isn't code-signed. Click **More info → Run anyway**.
 
@@ -242,7 +243,7 @@ Windows SmartScreen may warn you because the exe isn't code-signed. Click **More
 | **Crashes** | Crashes, freezes, driver resets, blue screens, sudden shutdowns and hardware errors from the last 60 days, each explained, plus a link to Windows' Reliability Monitor. |
 | **Theme** | The theme and accent colour of every Kinetik app's windows and menus. |
 | **General** | Update interval, shift left, left-click action, hide in fullscreen, show on all taskbars, tray icon (spinning, with a choice of backgrounds), taskbar button, desktop shortcut, warning limits, notifications, profiles and backup, run at startup, restart as administrator, and restore default settings. |
-| **About** | Version number, **Check for updates** (installs a newer version for you), **Include test versions**, and copyright. |
+| **About** | Version number, **Install** or **Check for updates**, **Check automatically**, **Include test versions**, and copyright. |
 
 ### Screenshots
 
@@ -297,7 +298,7 @@ Releases are built by GitHub Actions, not by hand. **Dev builds:** every push to
 
 ## Portable mode
 
-Create an empty file named `portable.txt` next to `KinetikStats.exe` (or use **Settings → General → Portable mode**) and restart. Settings, timeline, screen time, profiles and game sessions are then kept in a `KinetikStats-data` folder beside the exe, and nothing is written to the registry, your profile or Documents. Delete `portable.txt` to go back. Releases also include `KinetikStats-portable.zip`, which already contains `portable.txt`. The optional run-at-startup entry still lives in the registry, and the shared diagnostics and recovery folders stay in `%LOCALAPPDATA%\Kinetik`.
+Create an empty file named `portable.txt` next to `KinetikStats.exe` (or use **Settings → General → Portable mode**) and restart. Settings, timeline, screen time, profiles and game sessions are then kept in a `KinetikStats-data` folder beside the exe, and nothing is written to the registry, your profile or Documents. Delete `portable.txt` to go back. Releases also include `KinetikStats-portable.zip`, which already contains `portable.txt`. The optional run-at-startup entry still lives in the registry, and the shared diagnostics and recovery folders stay in `%LOCALAPPDATA%\Kinetik`. Updating a portable copy replaces the exe in its own folder; `portable.txt` and `KinetikStats-data` are left alone.
 
 ## Requirements
 
@@ -517,7 +518,7 @@ Found a bug or want a feature? [Open an issue](../../issues) and include your Wi
 
 ## License
 
-Copyright © 2026 Akila Sella Hennedige.
+Copyright © 2026 Akila Sella Hennedige. Modified by SailHighSea, 2026.
 
 Released under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-or-later). You're free to use, study, modify and share it, including commercially, as long as anything you distribute that's based on it is also released under the GPL with its source code available.
 

@@ -1725,6 +1725,42 @@ namespace KinetikSuite
         public static string StartError(int error) { return error == 5 ? Denied : "couldn't start (error " + error + ")"; }
     }
 
+    // What an update may write, taken from a release's zip in memory. KinetikStats.exe must match the published SHA-256
+    // and replaces the running exe under whatever name it has, so a portable or renamed copy is updated where it is.
+    // LICENSE is the only other file written: portable.txt and the data folder are never touched.
+    public static class UpdatePackage
+    {
+        public const string Exe = "KinetikStats.exe";
+        public static Dictionary<string, byte[]> Read(byte[] zip, string sha256, string runningName)
+        {
+            var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            long expanded = 0;
+            using (var za = new System.IO.Compression.ZipArchive(new MemoryStream(zip), System.IO.Compression.ZipArchiveMode.Read))
+                foreach (var en in za.Entries)
+                {
+                    var name = en.FullName.Replace('\\', '/');
+                    if (name != Exe && name != "LICENSE") continue;
+                    expanded += en.Length;
+                    if (expanded > (128 << 20) || files.ContainsKey(name)) throw new IOException("Invalid or oversized release archive");
+                    if (en.Length > 32 << 20) throw new IOException(name + " is too large");
+                    using (var st = en.Open()) using (var ms = new MemoryStream())
+                    {
+                        var buffer = new byte[16384]; int read;
+                        while ((read = st.Read(buffer, 0, buffer.Length)) > 0) { if (ms.Length + read > en.Length) throw new IOException("Invalid archive entry size"); ms.Write(buffer, 0, read); }
+                        if (ms.Length != en.Length) throw new IOException("Incomplete archive entry");
+                        files[name] = ms.ToArray();
+                    }
+                }
+            byte[] exe;
+            if (!files.TryGetValue(Exe, out exe)) throw new IOException("The download doesn't contain " + Exe + ".");
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                if (!string.Equals(BitConverter.ToString(sha.ComputeHash(exe)).Replace("-", ""), sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("The downloaded " + Exe + " doesn't match the checksum in the release notes. Nothing was changed.");
+            if (!string.IsNullOrEmpty(runningName) && !runningName.Equals(Exe, StringComparison.OrdinalIgnoreCase)) { files.Remove(Exe); files[runningName] = exe; }
+            return files;
+        }
+    }
+
     // Where updates come from, and how this build names itself.
     public static class AppRepo
     {
@@ -1825,6 +1861,340 @@ namespace KinetikSuite
             for (int i = 1; i < times.Length; i++)
                 if (times[i] > since) frames.Add(new KeyValuePair<long, double>(times[i], (times[i] - times[i - 1]) * 1000.0 / frequency));
             return frames;
+        }
+    }
+
+    // A recorded benchmark: the "frames" CSV (every frame) and the sample CSV (every update). Both may have been edited
+    // or cut short, so a line that doesn't parse is skipped, never an error.
+    public class BenchRun
+    {
+        public const int MaxFrames = 2000000; // about three hours at 180 fps
+        public readonly List<double> At = new List<double>();                       // seconds into the run
+        public readonly List<float> Ms = new List<float>(), GpuBusy = new List<float>(), CpuBusy = new List<float>();
+        public readonly List<float> GpuTemp = new List<float>(), CpuTemp = new List<float>(), GpuLoad = new List<float>(); // per update
+        public string App = "";
+        public readonly List<BenchSample> Samples = new List<BenchSample>();
+
+        public static BenchRun Parse(IEnumerable<string> samples, IEnumerable<string> frames)
+        {
+            var run = new BenchRun();
+            var col = new Dictionary<string, int>();
+            foreach (var line in frames ?? new string[0])
+            {
+                var f = Split(line);
+                if (col.Count == 0) { Header(col, f); continue; }
+                float ms = Number(f, col, "Frame time ms"); float at = Number(f, col, "Seconds");
+                if (!(ms > 0) || ms > 60000 || float.IsNaN(at)) continue;
+                run.At.Add(at); run.Ms.Add(ms);
+                run.GpuBusy.Add(Number(f, col, "GPU busy ms (estimate)")); run.CpuBusy.Add(Number(f, col, "CPU busy ms"));
+                if (run.App == "") run.App = Text(f, col, "App");
+                if (run.Ms.Count >= MaxFrames) break;
+            }
+            col.Clear();
+            var clock = new List<double>(); double day = 0;
+            foreach (var line in samples ?? new string[0])
+            {
+                var f = Split(line);
+                if (col.Count == 0) { Header(col, f); continue; }
+                if (run.App == "") run.App = Text(f, col, "App");
+                Add(run.GpuTemp, Number(f, col, "GPU \u00B0C")); Add(run.CpuTemp, Number(f, col, "CPU \u00B0C")); Add(run.GpuLoad, Number(f, col, "GPU %"));
+                TimeSpan time;
+                if (TimeSpan.TryParse(Text(f, col, "Time"), CultureInfo.InvariantCulture, out time) && run.Samples.Count < MaxFrames)
+                {
+                    double now = time.TotalSeconds + day;
+                    if (clock.Count > 0 && now < clock[clock.Count - 1] - 43200) { day += 86400; now += 86400; } // past midnight
+                    clock.Add(now);
+                    run.Samples.Add(new BenchSample
+                    {
+                        At = Number(f, col, "Seconds"), Cpu = Number(f, col, "CPU %"), CpuMhz = Number(f, col, "CPU MHz"), CpuTemp = Number(f, col, "CPU \u00B0C"),
+                        Gpu = Number(f, col, "GPU %"), GpuMhz = Number(f, col, "GPU MHz"), GpuTemp = Number(f, col, "GPU \u00B0C"),
+                        CpuW = Number(f, col, "CPU W"), GpuW = Number(f, col, "GPU W"), Ram = Number(f, col, "RAM %"), RamGb = Number(f, col, "RAM GB"), VramGb = Number(f, col, "VRAM GB")
+                    });
+                }
+                if (run.GpuLoad.Count >= MaxFrames) break;
+            }
+            // Recordings without a "Seconds" column: line the clock times up so the last update meets the last frame.
+            if (run.Samples.Any(x => float.IsNaN(x.At)))
+                for (int i = 0; i < run.Samples.Count; i++)
+                    run.Samples[i].At = (float)((run.At.Count > 0 ? run.At[run.At.Count - 1] : clock[clock.Count - 1] - clock[0]) - (clock[clock.Count - 1] - clock[i]));
+            return run;
+        }
+
+        static void Add(List<float> list, float v) { if (!float.IsNaN(v)) list.Add(v); }
+        internal static void Header(Dictionary<string, int> col, List<string> f) { for (int i = 0; i < f.Count; i++) col[f[i].Trim().TrimStart('\uFEFF')] = i; }
+        internal static string Text(List<string> f, Dictionary<string, int> col, string name) { int i; return col.TryGetValue(name, out i) && i < f.Count ? f[i] : ""; }
+        internal static float Number(List<string> f, Dictionary<string, int> col, string name)
+        {
+            float v;
+            return float.TryParse(Text(f, col, name), NumberStyles.Float, CultureInfo.InvariantCulture, out v) && !float.IsInfinity(v) && v >= 0 ? v : float.NaN;
+        }
+        internal static List<string> Split(string line)
+        {
+            var parts = new List<string>(); var cell = new StringBuilder(); bool quoted = false;
+            for (int i = 0; line != null && i < line.Length; i++)
+            {
+                char ch = line[i];
+                if (ch == '"') { if (quoted && i + 1 < line.Length && line[i + 1] == '"') { cell.Append('"'); i++; } else quoted = !quoted; }
+                else if (ch == ',' && !quoted) { parts.Add(cell.ToString()); cell.Length = 0; }
+                else cell.Append(ch);
+            }
+            parts.Add(cell.ToString());
+            return parts;
+        }
+    }
+
+    public class BenchSample { public float At, CpuW, GpuW, Cpu, CpuMhz, CpuTemp, Gpu, GpuMhz, GpuTemp, Ram, RamGb, VramGb; }
+
+    // A moment where frames took far longer than the ones around them.
+    public class Stutter
+    {
+        public double At, Ms, Usual; // seconds into the run, the worst frame, and the typical frame around it
+        public int Frames;
+        public string Hint = "";
+
+        // A frame counts when it takes at least twice the typical time of its five seconds, and 8 ms more. Spikes within a
+        // second of each other are one stutter.
+        public static List<Stutter> Find(BenchRun run)
+        {
+            var found = new List<Stutter>();
+            int n = run.Ms.Count, from = 0;
+            var worst = new List<int>();
+            double last = double.NegativeInfinity;
+            while (from < n)
+            {
+                int to = from + 1;
+                while (to < n && run.At[to] - run.At[from] < 5) to++;
+                var sorted = run.Ms.GetRange(from, to - from).ToArray(); Array.Sort(sorted);
+                double usual = sorted[sorted.Length / 2];
+                for (int i = from; i < to; i++)
+                {
+                    double ms = run.Ms[i];
+                    if (ms < usual * 2 || ms - usual < 8) continue;
+                    if (found.Count == 0 || run.At[i] - last > 1) { found.Add(new Stutter { At = run.At[i], Ms = ms, Usual = usual }); worst.Add(i); }
+                    var s = found[found.Count - 1];
+                    s.Frames++; last = run.At[i];
+                    if (ms > s.Ms) { s.Ms = ms; s.Usual = usual; worst[found.Count - 1] = i; }
+                }
+                from = to;
+            }
+            if (found.Count == 0) return found;
+            var typical = new BenchSample
+            {
+                Cpu = Median(run, x => x.Cpu), CpuMhz = Median(run, x => x.CpuMhz), Gpu = Median(run, x => x.Gpu), GpuMhz = Median(run, x => x.GpuMhz)
+            };
+            int at = 0;
+            for (int k = 0; k < found.Count; k++)
+            {
+                // An update describes the time before it, so take the first one at or after the stutter.
+                while (at < run.Samples.Count - 1 && run.Samples[at].At < found[k].At) at++;
+                var now = run.Samples.Count > 0 && Math.Abs(run.Samples[at].At - found[k].At) <= 10 ? run.Samples[at] : null;
+                found[k].Hint = Explain(run, worst[k], now, now != null && at > 0 ? run.Samples[at - 1] : null, typical);
+            }
+            return found;
+        }
+
+        static float Median(BenchRun run, Func<BenchSample, float> pick)
+        {
+            var v = run.Samples.Select(pick).Where(x => !float.IsNaN(x)).ToArray(); Array.Sort(v);
+            return v.Length == 0 ? float.NaN : v[v.Length / 2];
+        }
+
+        // What else was going on. These happen at the same time; none of them proves a cause. NaN never matches.
+        static string Explain(BenchRun run, int frame, BenchSample now, BenchSample before, BenchSample typical)
+        {
+            var hints = new List<string>();
+            float ms = run.Ms[frame], cpu = run.CpuBusy[frame], gpu = run.GpuBusy[frame];
+            if (gpu >= 0.85f * ms) hints.Add("graphics card busy");
+            else if (cpu >= 0.75f * ms) hints.Add("processor busy");
+            else if (!float.IsNaN(cpu) && !float.IsNaN(gpu)) hints.Add("neither chip busy (loading or waiting)");
+            if (now != null)
+            {
+                if (now.Cpu >= 90 || now.Cpu >= typical.Cpu + 20) hints.Add("CPU load up");
+                if (now.Gpu <= typical.Gpu - 25) hints.Add("GPU load fell");
+                if (now.CpuTemp >= 90) hints.Add("CPU hot");
+                if (now.GpuTemp >= 85) hints.Add("GPU hot");
+                if (now.CpuMhz <= typical.CpuMhz * 0.85f) hints.Add("CPU clock fell");
+                if (now.GpuMhz <= typical.GpuMhz * 0.85f) hints.Add("GPU clock fell");
+                if (now.Ram >= 90) hints.Add("RAM nearly full");
+                if (before != null && now.RamGb - before.RamGb >= 0.5f) hints.Add("RAM use jumped");
+                if (before != null && now.VramGb - before.VramGb >= 0.3f) hints.Add("VRAM use jumped");
+            }
+            var text = string.Join(", ", hints.Take(3).ToArray());
+            return text == "" ? "nothing else stood out" : text;
+        }
+    }
+
+    // A stretch where the frame rate fell while a chip was very hot, or slowed its clock at its highest power.
+    public class Throttle
+    {
+        public double From, Seconds; // into the run
+        public string Why = "";
+
+        public static List<Throttle> Find(BenchRun run)
+        {
+            var found = new List<Throttle>();
+            var samples = run.Samples;
+            if (run.Ms.Count == 0 || samples.Count == 0) return found;
+            double total = 0; foreach (var ms in run.Ms) total += ms;
+            double average = run.Ms.Count * 1000.0 / total;
+            float cpuMhz = Median(samples, x => x.CpuMhz), gpuMhz = Median(samples, x => x.GpuMhz);
+            float cpuMax = Max(samples, x => x.CpuW), gpuMax = Max(samples, x => x.GpuW);
+            int frame = 0; double before = run.At[0] - run.Ms[0] / 1000.0, last = double.NegativeInfinity;
+            Throttle open = null;
+            foreach (var s in samples)
+            {
+                double ms = 0; int frames = 0;
+                while (frame < run.At.Count && run.At[frame] <= s.At) { ms += run.Ms[frame]; frames++; frame++; }
+                double from = before; before = s.At;
+                if (frames == 0 || frames * 1000.0 / ms > average * 0.85) continue; // not slow
+                var why = Reason("CPU", s.CpuTemp, 90, s.CpuMhz, cpuMhz, s.CpuW, cpuMax) ?? Reason("GPU", s.GpuTemp, 83, s.GpuMhz, gpuMhz, s.GpuW, gpuMax);
+                if (why == null) continue;
+                if (open == null || from - last > 5) { open = new Throttle { From = Math.Max(0, from - run.At[0]), Why = why }; found.Add(open); }
+                open.Seconds = s.At - run.At[0] - open.From;
+                last = s.At;
+            }
+            found.RemoveAll(t => t.Seconds < 3);
+            return found;
+        }
+
+        // Null when this chip shows no sign of it. NaN readings never match.
+        static string Reason(string chip, float temp, float hot, float mhz, float usual, float watts, float most)
+        {
+            bool slowed = mhz <= usual * 0.9f, capped = slowed && most > 0 && watts >= most * 0.97f;
+            if (!(temp >= hot) && !capped) return null;
+            var text = temp >= hot ? chip + " at " + temp.ToString("0", CultureInfo.InvariantCulture) + " \u00B0C" : chip + " at its highest power";
+            if (slowed) text += ", clock " + mhz.ToString("0", CultureInfo.InvariantCulture) + " MHz (usually " + usual.ToString("0", CultureInfo.InvariantCulture) + ")";
+            return text;
+        }
+        static float Median(List<BenchSample> samples, Func<BenchSample, float> pick)
+        {
+            var v = samples.Select(pick).Where(x => !float.IsNaN(x)).ToArray(); Array.Sort(v);
+            return v.Length == 0 ? float.NaN : v[v.Length / 2];
+        }
+        static float Max(List<BenchSample> samples, Func<BenchSample, float> pick) { return samples.Select(pick).Where(x => !float.IsNaN(x)).DefaultIfEmpty(0).Max(); }
+    }
+
+    // One line of Sessions.csv.
+    public class GameSession
+    {
+        public DateTime Start;
+        public string Game = "";
+        public float Minutes, Average, Low1, PeakGpu;
+
+        // Oldest first. Lines without a date, a game or an average are skipped.
+        public static List<GameSession> Parse(IEnumerable<string> lines)
+        {
+            var list = new List<GameSession>(); var col = new Dictionary<string, int>();
+            foreach (var line in lines ?? new string[0])
+            {
+                var f = BenchRun.Split(line);
+                if (col.Count == 0) { BenchRun.Header(col, f); continue; }
+                DateTime start;
+                var s = new GameSession
+                {
+                    Game = BenchRun.Text(f, col, "Game"), Minutes = BenchRun.Number(f, col, "Minutes"), Average = BenchRun.Number(f, col, "Average FPS"),
+                    Low1 = BenchRun.Number(f, col, "1% low FPS"), PeakGpu = BenchRun.Number(f, col, "Peak GPU \u00B0C")
+                };
+                if (s.Game == "" || !(s.Average > 0) || !DateTime.TryParseExact(BenchRun.Text(f, col, "Start"), "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out start)) continue;
+                s.Start = start; list.Add(s);
+                if (list.Count > 20000) list.RemoveAt(0);
+            }
+            return list.OrderBy(x => x.Start).ToList();
+        }
+    }
+
+    public class BenchSummary
+    {
+        public double Seconds, Average = double.NaN, Low1 = double.NaN, Low01 = double.NaN;
+        // Shares of the run (0-1) held back by the graphics card, by the processor, or by neither or unclear.
+        public double GpuBound = double.NaN, CpuBound = double.NaN, Other = double.NaN;
+        public bool FromLoad;     // no per-frame GPU busy: judged from GPU load, which can't show a CPU limit
+        public bool NoCpuBusy;    // no per-frame CPU busy, so "other" may be the processor
+
+        public static BenchSummary Of(BenchRun run)
+        {
+            var s = new BenchSummary();
+            int n = run.Ms.Count;
+            if (n > 0)
+            {
+                double total = 0;
+                foreach (var ms in run.Ms) total += ms;
+                s.Seconds = total / 1000; s.Average = n * 1000.0 / total;
+                var sorted = run.Ms.ToArray(); Array.Sort(sorted);
+                Func<double, double> pct = q => sorted[Math.Max(0, Math.Min(n - 1, (int)Math.Ceiling(q * n) - 1))];
+                s.Low1 = 1000 / Math.Max(0.01, pct(0.99)); s.Low01 = 1000 / Math.Max(0.01, pct(0.999)); // as the overlay counts them
+            }
+            int known = 0, gpu = 0, cpu = 0, cpuKnown = 0;
+            for (int i = 0; i < n; i++)
+            {
+                float g = run.GpuBusy[i], c = run.CpuBusy[i];
+                if (float.IsNaN(g)) continue;
+                known++;
+                if (!float.IsNaN(c)) cpuKnown++;
+                if (g >= 0.85f * run.Ms[i]) gpu++;
+                else if (g < 0.75f * run.Ms[i] && c >= 0.75f * run.Ms[i]) cpu++;
+            }
+            if (known >= 30 && known * 2 >= n)
+            {
+                s.GpuBound = gpu / (double)known; s.CpuBound = cpu / (double)known; s.Other = 1 - s.GpuBound - s.CpuBound;
+                s.NoCpuBusy = cpuKnown * 2 < known;
+            }
+            else if (run.GpuLoad.Count > 0)
+            {
+                s.FromLoad = s.NoCpuBusy = true;
+                s.GpuBound = run.GpuLoad.Count(v => v >= 95) / (double)run.GpuLoad.Count; s.CpuBound = 0; s.Other = 1 - s.GpuBound;
+            }
+            return s;
+        }
+
+        public string Verdict
+        {
+            get
+            {
+                if (double.IsNaN(GpuBound)) return "Not enough data to tell what limited the frame rate.";
+                if (GpuBound >= 0.6) return "Mostly limited by the graphics card. Lowering resolution or graphics settings should raise FPS.";
+                if (CpuBound >= 0.6) return "Mostly limited by the processor. Lowering resolution is unlikely to help much.";
+                if (NoCpuBusy && GpuBound < 0.4) return "The graphics card was mostly not the limit: the processor or a frame cap probably was.";
+                return "No single limit stands out.";
+            }
+        }
+
+        // Percentage change from a to b, and whether it counts: 1 better, -1 worse, 0 about the same (within 3%).
+        public static int Change(double a, double b, out double percent)
+        {
+            percent = a > 0 && !double.IsNaN(b) ? (b - a) * 100 / a : double.NaN;
+            return double.IsNaN(percent) || Math.Abs(percent) <= 3 ? 0 : percent > 0 ? 1 : -1;
+        }
+
+        // Average frame rate in each of "count" equal slices of "seconds"; NaN where the run has no frame.
+        public static double[] Timeline(BenchRun run, int count, double seconds)
+        {
+            var time = new double[count]; var frames = new int[count];
+            if (run.At.Count > 0)
+            {
+                double start = run.At[0] - run.Ms[0] / 1000.0;
+                for (int i = 0; i < run.At.Count; i++)
+                {
+                    int k = (int)((run.At[i] - start) / Math.Max(0.001, seconds) * count);
+                    k = Math.Max(0, Math.Min(count - 1, k));
+                    time[k] += run.Ms[i]; frames[k]++;
+                }
+            }
+            var fps = new double[count];
+            for (int i = 0; i < count; i++) fps[i] = time[i] > 0 ? frames[i] * 1000.0 / time[i] : double.NaN;
+            return fps;
+        }
+
+        // Frame counts in "bins" steps of a round width chosen so 99% of frames fit; the last bin takes the rest.
+        public static int[] Histogram(BenchRun run, int bins, out double width)
+        {
+            var counts = new int[bins]; width = 1;
+            if (run.Ms.Count == 0) return counts;
+            var sorted = run.Ms.ToArray(); Array.Sort(sorted);
+            double p99 = sorted[(int)((sorted.Length - 1) * 0.99)];
+            foreach (var step in new double[] { 0.5, 1, 2, 4, 5, 8, 10, 20, 50, 100 }) { width = step; if (step * (bins - 1) >= p99) break; }
+            foreach (var ms in sorted) counts[(int)Math.Min(bins - 1, ms / width)]++;
+            return counts;
         }
     }
 

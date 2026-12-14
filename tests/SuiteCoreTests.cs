@@ -119,6 +119,21 @@ partial class SuiteCoreTests
             var portableDir = PortableMode.Dir(exeDir);
             Check(portableDir == Path.Combine(exeDir, PortableMode.DataFolder) && PortableMode.Pick(portableDir, "usual", "Timeline.json") == Path.Combine(portableDir, "Timeline.json"), "portable data folder sits beside the exe");
             Check(PortableMode.Dir(null) == null && PortableMode.Dir("") == null && PortableMode.Dir(Path.Combine(portableRoot, "missing")) == null, "portable mode ignores a missing or empty folder");
+            // An update to a renamed portable copy: the new exe takes its name, portable.txt and the data stay.
+            var newExe = Encoding.ASCII.GetBytes("new exe");
+            var zipStream = new MemoryStream();
+            using (var za = new System.IO.Compression.ZipArchive(zipStream, System.IO.Compression.ZipArchiveMode.Create, true))
+                foreach (var entry in new[] { "KinetikStats.exe", "LICENSE", "portable.txt", "../evil.txt" })
+                    using (var st = za.CreateEntry(entry).Open()) st.Write(newExe, 0, newExe.Length);
+            var update = UpdatePackage.Read(zipStream.ToArray(), Hashes.Of(newExe), "MyStats.exe");
+            Check(string.Join(",", update.Keys.OrderBy(k => k)) == "LICENSE,MyStats.exe", "an update writes only the exe, under the running name, and the licence");
+            File.WriteAllText(Path.Combine(exeDir, "MyStats.exe"), "old exe"); Directory.CreateDirectory(portableDir); File.WriteAllText(Path.Combine(portableDir, "settings.kinetik"), "mine");
+            FileTransaction.Install(exeDir, update, Path.Combine(exeDir, "Old Versions", "update"));
+            Check(File.ReadAllText(Path.Combine(exeDir, "MyStats.exe")) == "new exe" && !File.Exists(Path.Combine(exeDir, "KinetikStats.exe"))
+                && PortableMode.Dir(exeDir) == portableDir && File.ReadAllText(Path.Combine(portableDir, "settings.kinetik")) == "mine", "a portable copy is replaced where it is and keeps its data");
+            Check(UpdatePackage.Read(zipStream.ToArray(), Hashes.Of(newExe).ToLowerInvariant(), "KinetikStats.exe").ContainsKey("KinetikStats.exe"), "the usual exe name is kept");
+            Reject(() => UpdatePackage.Read(zipStream.ToArray(), new string('0', 64), "KinetikStats.exe"), "update with a wrong checksum is refused");
+            Reject(() => UpdatePackage.Read(new byte[] { 1, 2, 3 }, Hashes.Of(newExe), "KinetikStats.exe"), "a damaged update download is refused");
             Directory.Delete(portableRoot, true);
             Check(OverlayPolicy.Show(true, true, false) == false && OverlayPolicy.Show(true, true, true) && !OverlayPolicy.Show(false, true, false) && OverlayPolicy.Show(true, false, false) && !OverlayPolicy.Show(false, false, true), "automatic overlay mode ignores the manual switch");
             Check(AppList.Add("a,B", "b.EXE") == "a,B" && AppList.Add("", " chrome.exe ") == "chrome" && AppList.Add(null, ",") == "", "app list adds once, ignoring case, .exe and commas");
@@ -179,6 +194,58 @@ partial class SuiteCoreTests
             Check(FrameLog.CpuSplit(calls, shown, 1000, out cpuBusy, out cpuWait) && float.IsNaN(cpuBusy[0]) && cpuWait[0] == 2 && cpuBusy[1] == 18 && cpuWait[1] == 5 && float.IsNaN(cpuBusy[2]) && cpuBusy[3] == 15 && cpuWait[3] == 1, "a frame splits into CPU busy and time inside the present call");
             Check(!FrameLog.CpuSplit(new KeyValuePair<long, long>[0], shown, 1000, out cpuBusy, out cpuWait), "no present calls means no CPU figures");
             Check(FrameLog.After(null, 0, 1000).Count == 0 && FrameLog.After(new long[] { 5 }, 0, 1000).Count == 0, "no frames give an empty log");
+            // Benchmarks: 98 GPU-bound frames of 10 ms and two CPU-bound ones of 40 ms, with junk lines between.
+            var frameLines = new List<string> { "Seconds,App,Frame time ms,GPU busy ms (estimate),CPU busy ms,CPU wait ms" };
+            double clock = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                bool slow = i >= 98; clock += slow ? 0.040 : 0.010;
+                frameLines.Add(clock.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + ",\"A, game\"," + (slow ? "40,8,38,1" : "10,9.5,2,7"));
+            }
+            frameLines.AddRange(new[] { "", "junk", "1,x,NaN,,,", "2,x,-5,,,", "3,x,1e99,,," });
+            var sampleLines = new[] { "Time,App,CPU \u00B0C,GPU %,GPU \u00B0C", "12:00:00.0,\"A, game\",60,99,70", "12:00:01.0,\"A, game\",,50,80", "12:00" };
+            var bench = BenchRun.Parse(sampleLines, frameLines);
+            var sum = BenchSummary.Of(bench);
+            Check(bench.Ms.Count == 100 && bench.App == "A, game" && bench.CpuTemp.Count == 1 && bench.GpuTemp.Max() == 80, "a benchmark is read by column name, skipping bad lines");
+            Check(Math.Abs(sum.Seconds - 1.06) < 0.001 && Math.Abs(sum.Average - 100 / 1.06) < 0.01 && Math.Abs(sum.Low1 - 25) < 0.01 && Math.Abs(sum.Low01 - 25) < 0.01, "benchmark average and lows");
+            Check(Math.Abs(sum.GpuBound - 0.98) < 0.001 && Math.Abs(sum.CpuBound - 0.02) < 0.001 && !sum.FromLoad && !sum.NoCpuBusy && sum.Verdict.Contains("graphics card"), "a run busy on the GPU is GPU limited");
+            var cpuRun = BenchRun.Parse(null, new[] { frameLines[0] }.Concat(Enumerable.Range(1, 40).Select(i => i + ",g,10,3,9,0")));
+            Check(BenchSummary.Of(cpuRun).CpuBound == 1 && BenchSummary.Of(cpuRun).Verdict.Contains("processor"), "an idle GPU with a busy CPU is CPU limited");
+            var capped = BenchSummary.Of(BenchRun.Parse(null, new[] { frameLines[0] }.Concat(Enumerable.Range(1, 40).Select(i => i + ",g,10,3,1,8"))));
+            Check(capped.Other == 1 && capped.Verdict == "No single limit stands out.", "both idle is a cap, not a limit");
+            var rough = BenchSummary.Of(BenchRun.Parse(sampleLines, null));
+            Check(rough.FromLoad && rough.GpuBound == 0.5 && double.IsNaN(rough.Average), "without busy figures the verdict comes from GPU load");
+            var none = BenchSummary.Of(BenchRun.Parse(null, null)); double unusedWidth;
+            Check(double.IsNaN(none.GpuBound) && none.Seconds == 0 && BenchSummary.Histogram(BenchRun.Parse(null, null), 12, out unusedWidth).Sum() == 0, "an empty recording gives no figures");
+            double pc;
+            Check(BenchSummary.Change(100, 110, out pc) == 1 && pc == 10 && BenchSummary.Change(100, 97, out pc) == 0 && BenchSummary.Change(100, 80, out pc) == -1 && BenchSummary.Change(double.NaN, 5, out pc) == 0, "changes within 3% are about the same");
+            var line = BenchSummary.Timeline(bench, 2, 1.06);
+            double width; var hist = BenchSummary.Histogram(bench, 12, out width);
+            Check(line.Length == 2 && Math.Abs(line[0] - 100) < 0.01 && line[1] < 100 && width == 4 && hist[2] == 98 && hist[10] == 2, "benchmark graph and histogram");
+            // Stutters: 10 ms frames with a pair of 50 ms ones at 3 s (CPU busy, RAM jumping) and one of 30 ms at 8 s.
+            var spiky = new List<string> { frameLines[0] }; double t = 0;
+            for (int i = 0; i < 1000; i++)
+            {
+                double ms = i == 300 || i == 302 ? 50 : i == 800 ? 30 : 10; t += ms / 1000;
+                spiky.Add(t.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + ",g," + ms + "," + (ms == 50 ? "5,45" : ms == 30 ? "28,2" : "9,2") + ",1");
+            }
+            var seen = new[] { "Time,App,CPU %,RAM GB,Seconds", "23:59:59,g,40,8,1", "00:00:01,g,95,9,3.2", "00:00:05,g,40,9,7", "00:00:07,g,40,9,9" };
+            var stutters = Stutter.Find(BenchRun.Parse(seen, spiky));
+            Check(stutters.Count == 2 && stutters[0].Frames == 2 && stutters[0].Ms == 50 && stutters[0].Usual == 10 && Math.Abs(stutters[0].At - 3.05) < 0.01 && stutters[1].Ms == 30, "spikes are found and close ones count once");
+            Check(stutters[0].Hint == "processor busy, CPU load up, RAM use jumped" && stutters[1].Hint == "graphics card busy", "a stutter lists what happened with it");
+            var old = BenchRun.Parse(new[] { "Time,App,CPU %", "23:59:59,g,40", "00:00:09,g,40" }, spiky);
+            Check(Math.Abs(old.Samples[1].At - t) < 0.01 && Math.Abs(old.Samples[1].At - old.Samples[0].At - 10) < 0.01, "older recordings are lined up by clock time, over midnight");
+            Check(Stutter.Find(BenchRun.Parse(null, null)).Count == 0 && Stutter.Find(cpuRun).Count == 0 && Stutter.Find(BenchRun.Parse(null, spiky))[0].Hint == "processor busy", "steady or empty runs have no stutters; frames alone still give a hint");
+            // Throttling: 100 fps, then 50 fps from 10 s to 16 s while the CPU sits at 95 degrees with its clock down.
+            var heat = new List<string> { frameLines[0] }; var temps = new List<string> { "Time,App,CPU MHz,CPU \u00B0C,Seconds" }; double ht = 0;
+            while (ht < 30) { double ms = ht >= 10 && ht < 16 ? 20 : 10; ht += ms / 1000; heat.Add(ht.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + ",g," + ms + ",,,"); }
+            for (int i = 1; i <= 30; i++) temps.Add("12:00:" + i.ToString("00") + ",g," + (i > 10 && i <= 16 ? "3600,95" : "4800,70") + "," + i);
+            var hot = Throttle.Find(BenchRun.Parse(temps, heat));
+            Check(hot.Count == 1 && Math.Abs(hot[0].From - 10) < 1.1 && Math.Abs(hot[0].Seconds - 6) < 1.1 && hot[0].Why == "CPU at 95 \u00B0C, clock 3600 MHz (usually 4800)", "a hot, slowed CPU with a falling frame rate is throttling");
+            Check(Throttle.Find(BenchRun.Parse(temps, frameLines)).Count == 0 && Throttle.Find(BenchRun.Parse(null, heat)).Count == 0 && Throttle.Find(cpuRun).Count == 0, "heat without a slowdown, or no readings, is not throttling");
+            var played = GameSession.Parse(new[] { "Start,Game,Minutes,Average FPS,1% low FPS,Peak CPU \u00B0C,Peak GPU \u00B0C,Peak GPU hot spot \u00B0C",
+                "2026-12-14 20:00,\"A, game\",30,90,60,70,75,", "2026-12-12 19:00,B,5,80,,,,", "bad,line", "2026-12-13 10:00,C,5,,,,," });
+            Check(played.Count == 2 && played[0].Game == "B" && float.IsNaN(played[0].Low1) && played[1].Game == "A, game" && played[1].PeakGpu == 75, "the session log is read oldest first, skipping bad lines");
             Check(Math.Abs(FrameGraphMath.Pct(16.7, 33.3) - 50.15) < 0.1, "frame graph guide sits at 16.7 ms");
             Check(FrameGraphMath.Pct(100, 33.3) == 100 && FrameGraphMath.Pct(-5, 33.3) == 0 && FrameGraphMath.Pct(10, 0) == 100, "frame graph position clamped");
             Check(watch.ElapsedMilliseconds < 1500, "overall HTTP deadline enforced");

@@ -7,6 +7,7 @@
 // Right-click the bar for Settings. Build: build.bat (uses the .NET Framework compiler built into Windows).
 //
 // Copyright (C) 2026 Akila Sella Hennedige
+// Modified by SailHighSea, 2026
 // This program is free software: you can redistribute it and/or modify it under the terms of the GNU General
 // Public License as published by the Free Software Foundation, either version 3 of the License, or (at your
 // option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
@@ -39,7 +40,7 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Kinetik Stats: taskbar overlay showing PC stats and device battery levels")]
 [assembly: AssemblyProduct("Kinetik Stats")]
 [assembly: AssemblyCompany("Akila Sella Hennedige")]
-[assembly: AssemblyCopyright("Copyright © 2026 Akila Sella Hennedige. GNU GPL v3.")]
+[assembly: AssemblyCopyright("Copyright © 2026 Akila Sella Hennedige. Modified by SailHighSea. GNU GPL v3.")]
 [assembly: AssemblyVersion("5.0.4.0")]
 [assembly: AssemblyFileVersion("5.0.4.0")]
 [assembly: AssemblyInformationalVersion("5.0.4")]
@@ -142,6 +143,7 @@ class Settings
     public bool TrayAnimate = true, TaskbarButton = false;
     public bool BarHover = true;      // hovering a stat on the bar shows its last minute and the top process
     public bool AllTaskbars = false;  // also show the bar on other monitors' taskbars
+    public bool UpdateAuto = true;    // look for a new version when Settings opens
     public bool UpdateBeta = false;   // offer test versions in the update check
     // Notifications
     public bool AlertTemps = true, AlertBattery = true, AlertDisk = true, AlertPing = false;
@@ -1369,7 +1371,7 @@ class Sampler
     public float[] BusyPerFrame(IList<KeyValuePair<long, double>> frames)
     {
         var meter = fpsMeter;
-        return meter == null || !cfg.GpuBusyOn ? new float[0] : meter.BusyPerFrame((int)fpsPid, frames);
+        return meter == null || !(cfg.GpuBusyOn || cfg.Recording) ? new float[0] : meter.BusyPerFrame((int)fpsPid, frames);
     }
 
     // Latest per-app network rates (bytes/s, sent + received), for the hover graph.
@@ -1399,7 +1401,7 @@ class Sampler
         ReadFps(s, wantFps || wantNet, wantBase);
         if (fpsMeter == null) return;
         fpsMeter.SetNet(wantNet);
-        fpsMeter.SetGpu(c.GpuBusyOn);
+        fpsMeter.SetGpu(c.GpuBusyOn || c.Recording);
         int pid = (int)fpsPid;
         if (pacing)
         {
@@ -4610,7 +4612,7 @@ class GameWatch
         {
             writer = SafeFile.Append(recordPath);
             writer.WriteLine("Time,App,FPS,Base FPS,1% low FPS,0.1% low FPS,Frame time ms,Latency ms,CPU %,CPU MHz,CPU °C,CPU W," +
-                             "GPU %,GPU °C,GPU hot spot °C,GPU MHz,GPU W,VRAM GB,RAM %,RAM GB");
+                             "GPU %,GPU °C,GPU hot spot °C,GPU MHz,GPU W,VRAM GB,RAM %,RAM GB,Seconds");
             frameWriter = SafeFile.Append(recordPath.Substring(0, recordPath.Length - 4) + " frames.csv");
             frameWriter.WriteLine("Seconds,App,Frame time ms,GPU busy ms (estimate),CPU busy ms,CPU wait ms");
             frameStart = frameLast = Stopwatch.GetTimestamp();
@@ -4636,7 +4638,7 @@ class GameWatch
                 n(s.Cpu, "0"), n(s.CpuMhz, "0"), n(s.CpuTemp, "0"), n(s.CpuPower, "0.0"),
                 s.HasGpu ? n(s.GpuUtil, "0") : "", s.HasGpu ? n(s.GpuTemp, "0") : "", n(s.GpuHotspot, "0"),
                 s.HasGpu ? n(s.GpuMhz, "0") : "", s.HasGpu ? n(s.GpuPower, "0.0") : "", s.HasGpu ? n(s.VramUsed, "0.00") : "",
-                s.RamLoad.ToString(ci), n(s.RamUsed, "0.00")));
+                s.RamLoad.ToString(ci), n(s.RamUsed, "0.00"), ((Stopwatch.GetTimestamp() - frameStart) / (double)Stopwatch.Frequency).ToString("0.000", ci)));
             rows++;
             var app = Csv(s.GameName != "" ? s.GameName : s.FpsApp);
             var frames = bar.Sampler.FramesAfter(frameLast);
@@ -7482,8 +7484,8 @@ static class ScreenTime
 }
 
 // ======================================================================= Updates
-// Asks GitHub for the latest release's version number. Nothing is downloaded or run automatically: a newer version
-// opens the release page in the browser, where the user downloads it themselves.
+// Asks GitHub for the latest release. Settings does this by itself (unless switched off) and says when there's a newer
+// version. Nothing is downloaded or installed until the user asks for it.
 static class Updates
 {
     const string Page = KinetikSuite.AppRepo.Web + "/releases"; // not /latest, which 404s while there are only test versions
@@ -7579,6 +7581,21 @@ static class Updates
         return e.TryGetProperty(name, out v) && v.ValueKind == System.Text.Json.JsonValueKind.True;
     }
 
+    static Release found;
+    static DateTime nextCheckUtc;
+    static bool foundWithBeta, checking;
+
+    // The newer version the last check found, or null. A test version isn't offered once test versions are off.
+    public static Release Available(bool beta) { return found != null && IsNewer(found) && (beta || found.Suffix == "") ? found : null; }
+
+    // Checks unless a recent check already answered: every 6 hours, or 10 minutes after a failed one. UI thread only.
+    public static void CheckIfDue(bool beta, Action done, Control owner)
+    {
+        if (checking || (DateTime.UtcNow < nextCheckUtc && beta == foundWithBeta)) return;
+        checking = true;
+        Check(beta, (latest, error) => { checking = false; done(); }, owner);
+    }
+
     // done(newest release, error) runs on the UI thread of `owner`. Test versions only when beta is set.
     public static void Check(bool beta, Action<Release, string> done, Control owner)
     {
@@ -7611,7 +7628,17 @@ static class Updates
                 if (best == null) throw new FormatException(beta ? "No releases found" : "No full release yet (turn on Include test versions)");
             }
             catch (Exception e) { err = e.Message; }
-            try { owner.BeginInvoke((Action)(() => done(best, err))); } catch { }
+            try
+            {
+                owner.BeginInvoke((Action)(() =>
+                {
+                    nextCheckUtc = DateTime.UtcNow + (err == null ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(10));
+                    foundWithBeta = beta;
+                    if (err == null) found = best;
+                    done(best, err);
+                }));
+            }
+            catch { checking = false; }
         });
     }
 
@@ -7627,31 +7654,7 @@ static class Updates
             {
                 if (r.ZipUrl == null) throw new IOException("This release has no KinetikStats.zip to install from.");
                 if (r.ExeSha == null) throw new IOException("This release doesn't list a checksum for KinetikStats.exe, so it can't be checked.");
-                var zip = GetBytes(r.ZipUrl, 64 << 20);
-                var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-                long expanded = 0;
-                using (var za = new System.IO.Compression.ZipArchive(new MemoryStream(zip), System.IO.Compression.ZipArchiveMode.Read))
-                    foreach (var en in za.Entries)
-                    {
-                        var name = en.FullName.Replace('\\', '/');
-                        if (name.EndsWith("/")) continue;
-                        if (name != Program.ExeName && name != "LICENSE") continue; // nothing else is written
-                        expanded += en.Length;
-                        if (expanded > (128 << 20) || files.ContainsKey(name)) throw new IOException("Invalid or oversized release archive");
-                        if (en.Length > 32 << 20) throw new IOException(name + " is too large");
-                        using (var st = en.Open()) using (var ms = new MemoryStream())
-                        {
-                            var buffer = new byte[16384]; int read;
-                            while ((read = st.Read(buffer, 0, buffer.Length)) > 0) { if (ms.Length + read > en.Length || ms.Length + read > (32 << 20)) throw new IOException("Invalid archive entry size"); ms.Write(buffer, 0, read); }
-                            if (ms.Length != en.Length) throw new IOException("Incomplete archive entry");
-                            files[name] = ms.ToArray();
-                        }
-                    }
-                byte[] exe;
-                if (!files.TryGetValue(Program.ExeName, out exe)) throw new IOException("The download doesn't contain KinetikStats.exe.");
-                using (var sha = System.Security.Cryptography.SHA256.Create())
-                    if (BitConverter.ToString(sha.ComputeHash(exe)).Replace("-", "") != r.ExeSha)
-                        throw new IOException("The downloaded KinetikStats.exe doesn't match the checksum in the release notes. Nothing was changed.");
+                var files = KinetikSuite.UpdatePackage.Read(GetBytes(r.ZipUrl, 64 << 20), r.ExeSha, Path.GetFileName(Application.ExecutablePath));
 
                 string dir = Path.GetDirectoryName(Application.ExecutablePath);
                 var backup = Path.Combine(dir, "Old Versions", "update-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
@@ -7664,7 +7667,7 @@ static class Updates
                 owner.BeginInvoke((Action)(() =>
                 {
                     if (err != null) { done(err); return; }
-                    try { Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), Program.ExeName), "--restart") { UseShellExecute = false }); }
+                    try { Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--restart") { UseShellExecute = false }); }
                     catch (Exception ex) { done("The update was installed, but restart failed: " + ex.Message); return; }
                     Program.Quit();
                 }));
@@ -11218,6 +11221,587 @@ class QrWindow : Form
     }
 }
 
+// ======================================================================= Benchmark report
+// Reads the recordings in one folder: a report for one run, or two runs side by side.
+class BenchForm : Form
+{
+    class Loaded { public string Title; public KinetikSuite.BenchRun Run; public KinetikSuite.BenchSummary Sum; public List<KinetikSuite.Stutter> Stutters; public List<KinetikSuite.Throttle> Throttles; }
+
+    static BenchForm open;
+    public static void Open(string folder)
+    {
+        if (open == null || open.IsDisposed) open = new BenchForm(folder);
+        open.Show(); open.WindowState = FormWindowState.Normal; open.Activate();
+    }
+
+    readonly string folder;
+    readonly FlowLayoutPanel bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, WrapContents = true };
+    readonly Panel header = new Panel { Dock = DockStyle.Top }, scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+    readonly Canvas canvas = new Canvas();
+    List<string> files = new List<string>();
+    int runAt, otherAt = -1, loading;
+    Loaded run, other;
+    string message = "";
+    bool history;
+    int gameAt;
+    List<KinetikSuite.GameSession> sessions = new List<KinetikSuite.GameSession>();
+    List<string> games = new List<string>();
+    List<KeyValuePair<DateTime, string>> drivers = new List<KeyValuePair<DateTime, string>>();
+
+    // When the graphics driver changed, from the Timeline. Replaceable, so the window can be shown with sample data.
+    public static Func<List<KeyValuePair<DateTime, string>>> DriverChanges = () => PcHistory.Read().Events
+        .Where(e => e.K == "Driver" && e.X.StartsWith("Graphics driver", StringComparison.Ordinal)).Select(e => new KeyValuePair<DateTime, string>(e.Time(), e.X)).ToList();
+
+    class Canvas : Control
+    {
+        public Canvas() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); }
+    }
+
+    public BenchForm(string folder)
+    {
+        this.folder = folder;
+        Theme.Use();
+        Text = "Kinetik Stats benchmarks";
+        BackColor = Theme.Bg; ForeColor = Theme.Text; Font = Theme.UI(9.5f);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        StartPosition = FormStartPosition.CenterScreen;
+        using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"))
+            if (st != null) Icon = new Icon(st);
+        header.BackColor = bar.BackColor = scroll.BackColor = canvas.BackColor = Theme.Bg;
+        header.Paint += (s, e) =>
+        {
+            const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            TextRenderer.DrawText(e.Graphics, history ? "Game history" : "Benchmarks", Theme.UI(17f, FontStyle.Bold), new Rectangle(Gutter, Theme.S(14), header.Width - 2 * Gutter, Theme.S(36)), Theme.Text, one);
+            TextRenderer.DrawText(e.Graphics, history ? "Frame rate from one session to the next." : other == null ? "What a recording says about your game." : "Two recordings, older first.", Theme.UI(9.5f),
+                new Rectangle(Gutter, Theme.S(50), header.Width - 2 * Gutter, Theme.S(22)), Theme.Sub, one);
+        };
+        header.Controls.Add(bar);
+        canvas.Paint += (s, e) => PaintCanvas(e.Graphics);
+        scroll.Controls.Add(canvas);
+        Controls.Add(scroll); Controls.Add(header);
+        scroll.Resize += (s, e) => Arrange();
+    }
+
+    static int Gutter { get { return Theme.S(20); } }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        KinetikSuite.Look.Current.Window(Handle);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        Theme.K = DeviceDpi / 96f;
+        var wa = Screen.FromControl(this).WorkingArea;
+        MinimumSize = new Size(Math.Min(Theme.S(600), wa.Width), Math.Min(Theme.S(420), wa.Height));
+        ClientSize = new Size(Math.Min(Theme.S(780), wa.Width - Theme.S(40)), Math.Min(Theme.S(820), wa.Height - Theme.S(60)));
+        CenterToScreen();
+        KinetikSuite.Look.Current.ScrollBars(scroll);
+        Scan();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        Theme.K = e.DeviceDpiNew / 96f;
+        Toolbar(); Arrange();
+    }
+
+    // A recording may have been added since the window was last in front.
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        if (IsHandleCreated && !history && !Runs().SequenceEqual(files)) Scan();
+    }
+
+    List<string> Runs()
+    {
+        try
+        {
+            return new DirectoryInfo(folder).GetFiles("*.csv").Where(f => !f.Name.EndsWith(" frames.csv", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(f => f.LastWriteTime).Take(100).Select(f => f.FullName).ToList();
+        }
+        catch { return new List<string>(); }
+    }
+
+    // "Game 2026-12-14 20.41.05.csv" reads as "Game, 14 Dec 20:41".
+    static string Title(string path)
+    {
+        var name = Path.GetFileNameWithoutExtension(path);
+        var m = Regex.Match(name, @"^(.*) (\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d)$");
+        DateTime at;
+        return m.Success && DateTime.TryParseExact(m.Groups[2].Value, "yyyy-MM-dd HH.mm.ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out at)
+            ? m.Groups[1].Value + ", " + at.ToString("d MMM HH:mm") : name;
+    }
+
+    void Scan()
+    {
+        var chosen = runAt < files.Count ? files[runAt] : null;
+        var compared = otherAt >= 0 && otherAt < files.Count ? files[otherAt] : null;
+        var before = files.FirstOrDefault();
+        files = Runs();
+        runAt = files.FirstOrDefault() == before && chosen != null ? Math.Max(0, files.IndexOf(chosen)) : 0; // a new recording is shown
+        otherAt = compared == null ? -1 : files.IndexOf(compared);
+        Toolbar(); Load();
+    }
+
+    void Toolbar()
+    {
+        foreach (Control old in bar.Controls.Cast<Control>().ToList()) old.Dispose();
+        bar.Padding = new Padding(Gutter, 0, Gutter, Theme.S(8));
+        if (history)
+        {
+            if (games.Count > 0)
+            {
+                var game = new Picker(games.ToArray(), gameAt, 250) { Height = Theme.S(44) };
+                game.SelectedIndexChanged += (s, e) => { gameAt = game.SelectedIndex; Arrange(); };
+                bar.Controls.Add(game);
+            }
+            Button("Back to report", () => { history = false; Later(); });
+            FitHeader();
+            return;
+        }
+        var titles = files.Select(Title).ToArray();
+        if (titles.Length > 0)
+        {
+            var pick = new Picker(titles, runAt, 250) { Height = Theme.S(44) };
+            pick.SelectedIndexChanged += (s, e) => { runAt = pick.SelectedIndex; if (otherAt == runAt) otherAt = -1; Later(); };
+            bar.Controls.Add(pick);
+        }
+        if (files.Count > 1)
+        {
+            var others = Enumerable.Range(0, files.Count).Where(i => i != runAt).ToList();
+            var compare = new Picker(new[] { "Compare with…" }.Concat(others.Select(i => titles[i])).ToArray(), others.IndexOf(otherAt) + 1, 250) { Height = Theme.S(44) };
+            compare.SelectedIndexChanged += (s, e) => { otherAt = compare.SelectedIndex == 0 ? -1 : others[compare.SelectedIndex - 1]; Later(); };
+            bar.Controls.Add(compare);
+        }
+        if (otherAt >= 0) Button("Back to report", () => { otherAt = -1; Later(); });
+        Button("Game history", () => { history = true; Later(); });
+        Button("Open folder", () => { try { Directory.CreateDirectory(folder); } catch { } GameWatch.OpenFolder(folder); });
+        FitHeader();
+    }
+
+    // The controls wrap onto more rows in a narrow window, and the header grows to hold them.
+    void FitHeader() { header.Height = Theme.S(78) + bar.GetPreferredSize(new Size(Math.Max(1, ClientSize.Width), 0)).Height; }
+
+    void Button(string text, Action click)
+    {
+        var b = new KButton(text, false) { BackColor = Theme.Bg };
+        b.Height = Theme.S(44);
+        b.Click += (s, e) => click();
+        bar.Controls.Add(b);
+    }
+
+    // The toolbar is rebuilt after the control that asked for it has finished with its event.
+    void Later() { BeginInvoke((Action)(() => { if (IsDisposed) return; Toolbar(); if (history) LoadHistory(); else Load(); })); }
+
+    static IEnumerable<string> Lines(string path)
+    {
+        if (!File.Exists(path)) yield break;
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            if (fs.Length > 128 << 20) throw new IOException(Path.GetFileName(path) + " is too large to open here.");
+            using (var r = new StreamReader(fs))
+                for (var line = r.ReadLine(); line != null; line = r.ReadLine()) yield return line;
+        }
+    }
+
+    static Loaded Read(string path)
+    {
+        var parsed = KinetikSuite.BenchRun.Parse(Lines(path), Lines(path.Substring(0, path.Length - 4) + " frames.csv"));
+        return new Loaded { Title = Title(path), Run = parsed, Sum = KinetikSuite.BenchSummary.Of(parsed), Stutters = KinetikSuite.Stutter.Find(parsed), Throttles = KinetikSuite.Throttle.Find(parsed) };
+    }
+
+    // Long recordings have hundreds of thousands of frames, so files are read off the UI thread.
+    new void Load()
+    {
+        int ticket = ++loading;
+        run = other = null;
+        message = files.Count == 0 ? "No recordings yet. Press Ctrl+Shift+F11 in a game to record one, and again to stop." : "Reading…";
+        Arrange();
+        if (files.Count == 0) return;
+        string first = files[runAt], second = otherAt >= 0 ? files[otherAt] : null;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Loaded a = null, b = null; string error = null;
+            try
+            {
+                a = Read(first);
+                if (second != null)
+                {
+                    b = Read(second);
+                    if (File.GetLastWriteTimeUtc(second) < File.GetLastWriteTimeUtc(first)) { var t = a; a = b; b = t; } // older first
+                }
+            }
+            catch (Exception ex) { error = "Couldn't read the recording. " + ex.Message; }
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (ticket != loading || IsDisposed) return;
+                    run = a; other = b; message = error;
+                    header.Invalidate(); Arrange();
+                }));
+            }
+            catch (InvalidOperationException) { } // the window has closed
+        });
+    }
+
+    const int Listed = 8; // the worst stutters shown
+
+    void LoadHistory()
+    {
+        int ticket = ++loading;
+        message = "Reading…"; sessions.Clear(); games.Clear(); Arrange();
+        var path = Path.Combine(Path.GetDirectoryName(folder), "Sessions.csv");
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            var read = new List<KinetikSuite.GameSession>(); var changes = new List<KeyValuePair<DateTime, string>>(); string error = null;
+            try { read = KinetikSuite.GameSession.Parse(Lines(path)); }
+            catch (Exception ex) { error = "Couldn't read the session log. " + ex.Message; }
+            try { changes = DriverChanges(); } catch (Exception ex) { Program.Log(ex); } // the graph works without them
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (ticket != loading || IsDisposed) return;
+                    sessions = read; drivers = changes; gameAt = 0;
+                    games = read.OrderByDescending(x => x.Start).Select(x => x.Game).Distinct().ToList();
+                    message = error ?? (games.Count == 0 ? "No sessions yet. One is saved when a game you played for a minute or more closes, with Session summary on." : null);
+                    Toolbar(); Arrange();
+                }));
+            }
+            catch (InvalidOperationException) { } // the window has closed
+        });
+    }
+
+    const int Sessions = 10; // shown in the table
+
+    void History(Graphics g, float x, float y, float w)
+    {
+        var all = sessions.Where(s => s.Game == games[gameAt]).ToList();
+        if (all.Count > 40) all = all.Skip(all.Count - 40).ToList();
+        var last = all[all.Count - 1];
+        var before = all.Take(all.Count - 1).Skip(Math.Max(0, all.Count - 6)).ToList();
+        string trend = "Play it again to see a trend.";
+        if (before.Count > 0)
+        {
+            double pct; int c = KinetikSuite.BenchSummary.Change(before.Average(s => s.Average), last.Average, out pct);
+            trend = "The last session averaged " + Fps(last.Average) + " fps, " + (c == 0 ? "about the same as" : Math.Abs(pct).ToString("0") + "% " + (c > 0 ? "above" : "below")) + " the " + (before.Count == 1 ? "one" : before.Count.ToString()) + " before it.";
+        }
+        Words(g, trend, 10f, Theme.Text, new RectangleF(x, y, w, Theme.S(40)), TextFormatFlags.WordBreak);
+        y += Theme.S(40);
+
+        Heading(g, "FPS by session: average solid, 1% low dashed. A vertical line is a graphics driver change.", x, ref y, w);
+        float h = Theme.S(130), left = x + Theme.S(30), width = w - Theme.S(36);
+        double top = KinetikSuite.FrameGraphMath.Ceiling(all.Select(s => (double)s.Average));
+        Func<int, float> px = i => all.Count == 1 ? left + width / 2 : left + width * i / (all.Count - 1);
+        Func<float, float> py = v => y + h * (1 - (float)Math.Min(1, v / top));
+        Axis(g, x, y, w, h, top);
+        var marked = drivers.Where(d => d.Key > all[0].Start && d.Key <= last.Start).ToList();
+        using (var pen = new Pen(Theme.Sub, 1))
+            foreach (var d in marked)
+            {
+                int i = all.FindIndex(s => s.Start >= d.Key);
+                float at = (px(i - 1) + px(i)) / 2;
+                g.DrawLine(pen, at, y, at, y + h);
+            }
+        for (int n = 0; n < 2; n++)
+        {
+            var colour = n == 0 ? Theme.Accent : Theme.WarnText;
+            var points = new List<PointF>();
+            using (var b = new SolidBrush(colour))
+                for (int i = 0; i < all.Count; i++)
+                {
+                    float v = n == 0 ? all[i].Average : all[i].Low1;
+                    if (float.IsNaN(v)) continue;
+                    var at = new PointF(px(i), py(v)); points.Add(at);
+                    g.FillEllipse(b, at.X - Theme.S(3), at.Y - Theme.S(3), Theme.S(6), Theme.S(6));
+                }
+            using (var pen = new Pen(colour, Theme.S(1.5f)))
+            {
+                if (n == 1) pen.DashPattern = new float[] { 4, 3 };
+                if (points.Count > 1) g.DrawLines(pen, points.ToArray());
+            }
+        }
+        Words(g, all[0].Start.ToString("d MMM"), 8f, Theme.Sub, new RectangleF(left, y + h + Theme.S(3), Theme.S(70), Theme.S(16)));
+        Words(g, last.Start.ToString("d MMM"), 8f, Theme.Sub, new RectangleF(x + w - Theme.S(70), y + h + Theme.S(3), Theme.S(70), Theme.S(16)), TextFormatFlags.Right);
+        y += h + Theme.S(24);
+
+        Heading(g, "Recent sessions", x, ref y, w);
+        var rows = all.AsEnumerable().Reverse().Take(Sessions).Select(s => new[] { s.Start.ToString("d MMM HH:mm"),
+            float.IsNaN(s.Minutes) ? "–" : s.Minutes.ToString("0"), Fps(s.Average), Fps(s.Low1), float.IsNaN(s.PeakGpu) ? "–" : s.PeakGpu.ToString("0") }).ToArray();
+        Table(g, x, y, w, new[] { "", "Minutes", "Average", "1% low", "GPU °C" }, rows, null);
+        y += Theme.S(28) * (rows.Length + 1);
+        if (marked.Count > 0) Heading(g, "Driver changes in this time", x, ref y, w);
+        foreach (var d in marked.OrderByDescending(d => d.Key).Take(4))
+        {
+            Words(g, d.Key.ToString("d MMM") + ": " + d.Value, 9.5f, Theme.Text, new RectangleF(x, y, w, Theme.S(20)));
+            y += Theme.S(22);
+        }
+    }
+
+    void Throttles(Graphics g, float x, float y, float w)
+    {
+        var all = run.Throttles;
+        Heading(g, "Throttling", x, ref y, w);
+        if (all.Count == 0)
+        {
+            bool known = run.Run.Samples.Any(s => !float.IsNaN(s.CpuTemp) || !float.IsNaN(s.GpuTemp));
+            Words(g, known ? "None seen. The frame rate never fell while a chip was very hot or at its power ceiling." : "No temperatures were recorded, so this can't be checked.",
+                9.5f, Theme.Text, new RectangleF(x, y, w, Theme.S(20)));
+            return;
+        }
+        var rows = all.Take(Listed).Select(t => new[] { Length(t.From), Length(t.Seconds), t.Why }).ToArray();
+        Rows(g, x, y, w, new[] { "From", "For", "Likely limit" }, rows);
+    }
+
+    // Two narrow columns and a wide one, left aligned.
+    void Rows(Graphics g, float x, float y, float w, string[] head, string[][] rows)
+    {
+        float[] widths = { Theme.S(60), Theme.S(110), w - Theme.S(170) };
+        for (int row = -1; row < rows.Length; row++)
+        {
+            float at = x, ry = y + (row + 1) * Theme.S(28);
+            if (row >= 0) using (var p = new Pen(Theme.Border)) g.DrawLine(p, x, ry, x + w, ry);
+            for (int i = 0; i < widths.Length; i++)
+            {
+                Words(g, (row < 0 ? head : rows[row])[i], 9.5f, row < 0 ? Theme.Sub : Theme.Text, new RectangleF(at, ry + Theme.S(5), widths[i] - Theme.S(8), Theme.S(20)));
+                at += widths[i];
+            }
+        }
+    }
+
+    void Axis(Graphics g, float x, float y, float w, float h, double top)
+    {
+        using (var grid = new Pen(Theme.Border))
+            foreach (double part in new[] { 0.0, 0.5, 1.0 })
+            {
+                float gy = y + (float)(h * (1 - part));
+                g.DrawLine(grid, x + Theme.S(30), gy, x + w, gy);
+                Words(g, (top * part).ToString("0"), 8f, Theme.Sub, new RectangleF(x, gy - Theme.S(8), Theme.S(26), Theme.S(16)), TextFormatFlags.Right);
+            }
+    }
+
+    void Arrange()
+    {
+        FitHeader();
+        int width = scroll.ClientSize.Width;
+        int tall = history ? (games.Count == 0 ? 120 : 860)
+            : run == null ? 120 : other != null ? 580
+            : 700 + 28 * (Math.Min(Listed, run.Stutters.Count) + 1) + 70 + 28 * Math.Min(Listed, run.Throttles.Count);
+        canvas.SetBounds(0, scroll.AutoScrollPosition.Y, width, Theme.S(tall));
+        canvas.Invalidate(); header.Invalidate();
+    }
+
+    // ---- drawing
+    void Words(Graphics g, string text, float size, Color col, RectangleF r, TextFormatFlags extra = TextFormatFlags.Left, FontStyle style = FontStyle.Regular)
+    {
+        TextRenderer.DrawText(g, text, Theme.UI(size, style), Rectangle.Round(r), col, extra | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+    }
+
+    static string Fps(double v) { return double.IsNaN(v) ? "–" : v.ToString("0"); }
+    static string Length(double seconds) { return (int)seconds / 60 + ":" + ((int)seconds % 60).ToString("00"); }
+    static string Share(double v) { return double.IsNaN(v) ? "–" : (v * 100).ToString("0") + "%"; }
+
+    void PaintCanvas(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float x = Gutter, w = canvas.Width - 2 * Gutter, y = Theme.S(8);
+        if (w < 50) return;
+        if (history && games.Count > 0) { History(g, x, y, w); return; }
+        if (history || run == null) { Words(g, message ?? "", 10f, Theme.Sub, new RectangleF(x, y, w, Theme.S(60)), TextFormatFlags.WordBreak); return; }
+        if (other == null) Report(g, x, y, w); else Compare(g, x, y, w);
+    }
+
+    void Heading(Graphics g, string text, float x, ref float y, float w)
+    {
+        y += Theme.S(14);
+        Words(g, text, 9.5f, Theme.Sub, new RectangleF(x, y, w, Theme.S(20)));
+        y += Theme.S(24);
+    }
+
+    void Report(Graphics g, float x, float y, float w)
+    {
+        var s = run.Sum; var r = run.Run;
+        string[] names = { "Average FPS", "1% low", "0.1% low", "Length" };
+        string[] values = { Fps(s.Average), Fps(s.Low1), Fps(s.Low01), r.Ms.Count == 0 ? "–" : Length(s.Seconds) };
+        float gap = Theme.S(8), cw = (w - 3 * gap) / 4;
+        for (int i = 0; i < 4; i++)
+        {
+            float cx = x + i * (cw + gap);
+            Theme.FillRound(g, new RectangleF(cx, y, cw, Theme.S(60)), 8, Theme.Card);
+            Words(g, names[i], 9f, Theme.Sub, new RectangleF(cx + Theme.S(10), y + Theme.S(7), cw - Theme.S(14), Theme.S(18)));
+            Words(g, values[i], 16f, Theme.Text, new RectangleF(cx + Theme.S(10), y + Theme.S(26), cw - Theme.S(14), Theme.S(30)), TextFormatFlags.Left, FontStyle.Bold);
+        }
+        y += Theme.S(60);
+
+        Heading(g, s.FromLoad ? "What limited the frame rate (rough, from GPU load)" : "What limited the frame rate", x, ref y, w);
+        if (!double.IsNaN(s.GpuBound))
+        {
+            double[] shares = { s.GpuBound, s.CpuBound, s.Other };
+            Color[] colours = { Theme.Accent, Theme.WarnText, Theme.Sub };
+            string[] labels = { "GPU", "CPU", s.FromLoad ? "Not the GPU" : s.NoCpuBusy ? "CPU, frame cap or unclear" : "Frame cap or unclear" };
+            float at = x;
+            for (int i = 0; i < 3; i++)
+            {
+                float part = (float)(w * shares[i]);
+                if (part >= 1) using (var b = new SolidBrush(colours[i])) g.FillRectangle(b, at, y, part, Theme.S(20));
+                at += part;
+            }
+            y += Theme.S(26); at = x;
+            for (int i = 0; i < 3; i++)
+            {
+                if (i == 1 && s.FromLoad) continue;
+                using (var b = new SolidBrush(colours[i])) g.FillRectangle(b, at, y + Theme.S(4), Theme.S(10), Theme.S(10));
+                var label = labels[i] + " " + Share(shares[i]);
+                float lw = TextRenderer.MeasureText(label, Theme.UI(9f)).Width;
+                Words(g, label, 9f, Theme.Text, new RectangleF(at + Theme.S(14), y, lw, Theme.S(20)));
+                at += lw + Theme.S(28);
+            }
+            y += Theme.S(24);
+        }
+        Words(g, s.Verdict, 10f, Theme.Text, new RectangleF(x, y, w, Theme.S(40)), TextFormatFlags.WordBreak);
+        y += Theme.S(40);
+
+        Heading(g, "Frame rate over the run", x, ref y, w);
+        if (r.Ms.Count == 0) { Words(g, "No frames were recorded. The FPS counter needs admin.", 9.5f, Theme.Sub, new RectangleF(x, y, w, Theme.S(20))); y += Theme.S(110); }
+        else { Lines(g, x, y, w, Theme.S(110), s.Seconds, run); Marks(g, x, y, w, s.Seconds); y += Theme.S(130); }
+
+        float half = (w - Theme.S(20)) / 2, top = y;
+        Heading(g, "Frame times (ms)", x, ref y, half);
+        if (r.Ms.Count > 0)
+        {
+            double width; var counts = KinetikSuite.BenchSummary.Histogram(r, 12, out width);
+            float bw = half / counts.Length, most = Math.Max(1, counts.Max());
+            for (int i = 0; i < counts.Length; i++)
+            {
+                float h = counts[i] == 0 ? 0 : Math.Max(2, Theme.S(80) * counts[i] / most);
+                using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, x + i * bw + 1, y + Theme.S(80) - h, bw - 2, h);
+                if (i % 3 == 0) Words(g, (i * width).ToString("0.#"), 8f, Theme.Sub, new RectangleF(x + i * bw, y + Theme.S(84), bw * 2, Theme.S(16)));
+            }
+            Words(g, ((counts.Length - 1) * width).ToString("0.#") + "+", 8f, Theme.Sub, new RectangleF(x + half - bw * 2, y + Theme.S(84), bw * 2, Theme.S(16)), TextFormatFlags.Right);
+        }
+
+        float tx = x + half + Theme.S(20), ty = top;
+        Heading(g, "Temperatures and load", tx, ref ty, half);
+        Table(g, tx, ty, half, new[] { "", "Average", "Peak" }, new[] { Stat("GPU °C", r.GpuTemp), Stat("CPU °C", r.CpuTemp), Stat("GPU load %", r.GpuLoad) }, null);
+        y += Theme.S(112);
+        if (r.Ms.Count > 0)
+        {
+            Stutters(g, x, y, w);
+            y += Theme.S(38) + Theme.S(28) * (run.Stutters.Count == 0 ? 1 : Math.Min(Listed, run.Stutters.Count) + 1);
+            Throttles(g, x, y, w);
+        }
+    }
+
+    // A triangle above the frame-rate graph wherever a stutter was found (the same edges as Lines).
+    void Marks(Graphics g, float x, float y, float w, double seconds)
+    {
+        var r = run.Run;
+        float left = x + Theme.S(30), width = w - Theme.S(30), a = Theme.S(4);
+        using (var b = new SolidBrush(Theme.WarnText))
+            foreach (var s in run.Stutters)
+            {
+                float px = left + width * (float)Math.Max(0, Math.Min(1, (s.At - r.At[0] + r.Ms[0] / 1000.0) / Math.Max(0.001, seconds)));
+                g.FillPolygon(b, new[] { new PointF(px - a, y - a * 2), new PointF(px + a, y - a * 2), new PointF(px, y) });
+            }
+    }
+
+    void Stutters(Graphics g, float x, float y, float w)
+    {
+        var all = run.Stutters;
+        Heading(g, all.Count == 0 ? "Stutters" : "Stutters: " + all.Count + " (" + PerMinute(run) + " a minute, marked ▼ on the graph)" + (all.Count > Listed ? ". The worst " + Listed + ":" : ""), x, ref y, w);
+        if (all.Count == 0) { Words(g, "None found. No frame took twice as long as those around it.", 9.5f, Theme.Text, new RectangleF(x, y, w, Theme.S(20))); return; }
+        var rows = all.OrderByDescending(s => s.Ms).Take(Listed).OrderBy(s => s.At)
+            .Select(s => new[] { Length(s.At - run.Run.At[0] + run.Run.Ms[0] / 1000.0), s.Ms.ToString("0") + " ms", s.Hint }).ToArray();
+        Rows(g, x, y, w, new[] { "At", "Longest frame", "Happening at the same time" }, rows);
+    }
+
+    static string PerMinute(Loaded l) { return l.Sum.Seconds > 0 ? (l.Stutters.Count * 60 / l.Sum.Seconds).ToString("0.0") : "–"; }
+
+    static string[] Stat(string name, List<float> v) { return new[] { name, v.Count == 0 ? "–" : v.Average().ToString("0"), v.Count == 0 ? "–" : v.Max().ToString("0") }; }
+
+    // The first column is twice as wide as the others. "colour" tints the last column of a row.
+    void Table(Graphics g, float x, float y, float w, string[] head, string[][] rows, Color[] colour)
+    {
+        float unit = w / (head.Length + 1);
+        for (int row = -1; row < rows.Length; row++)
+        {
+            var cells = row < 0 ? head : rows[row];
+            float at = x, ry = y + (row + 1) * Theme.S(28);
+            if (row >= 0) using (var p = new Pen(Theme.Border)) g.DrawLine(p, x, ry, x + w, ry);
+            for (int i = 0; i < cells.Length; i++)
+            {
+                float cw = i == 0 ? unit * 2 : unit;
+                var col = row < 0 || i == 0 ? Theme.Sub : colour != null && i == cells.Length - 1 ? colour[row] : Theme.Text;
+                Words(g, cells[i], 9.5f, col, new RectangleF(at, ry + Theme.S(5), cw - Theme.S(4), Theme.S(20)), i == 0 ? TextFormatFlags.Left : TextFormatFlags.Right);
+                at += cw;
+            }
+        }
+    }
+
+    // Frame rate against time. With two runs the first is dashed, so they differ by more than colour.
+    void Lines(Graphics g, float x, float y, float w, float h, double seconds, params Loaded[] runs)
+    {
+        float left = x + Theme.S(30), width = w - Theme.S(30);
+        int count = Math.Max(2, Math.Min(300, (int)(seconds * 4)));
+        var series = runs.Select(r => KinetikSuite.BenchSummary.Timeline(r.Run, count, seconds)).ToArray();
+        double top = KinetikSuite.FrameGraphMath.Ceiling(series.SelectMany(v => v));
+        Axis(g, x, y, w, h, top);
+        for (int n = 0; n < series.Length; n++)
+        {
+            bool older = series.Length > 1 && n == 0;
+            using (var pen = new Pen(older ? Theme.WarnText : Theme.Accent, Theme.S(1.5f)) { LineJoin = LineJoin.Round })
+            {
+                if (older) pen.DashPattern = new float[] { 4, 3 };
+                var points = new List<PointF>();
+                for (int i = 0; i <= count; i++)
+                {
+                    if (i < count && !double.IsNaN(series[n][i])) { points.Add(new PointF(left + width * i / (count - 1), y + (float)(h * (1 - Math.Min(1, series[n][i] / top))))); continue; }
+                    if (points.Count > 1) g.DrawLines(pen, points.ToArray());
+                    points.Clear();
+                }
+            }
+        }
+        Words(g, "0:00", 8f, Theme.Sub, new RectangleF(left, y + h + Theme.S(3), Theme.S(50), Theme.S(16)));
+        Words(g, Length(seconds), 8f, Theme.Sub, new RectangleF(x + w - Theme.S(60), y + h + Theme.S(3), Theme.S(60), Theme.S(16)), TextFormatFlags.Right);
+    }
+
+    void Compare(Graphics g, float x, float y, float w)
+    {
+        var a = run.Sum; var b = other.Sum;
+        var rows = new List<string[]>(); var colours = new List<Color>();
+        Action<string, double, double> rate = (name, va, vb) =>
+        {
+            double pct; int c = KinetikSuite.BenchSummary.Change(va, vb, out pct);
+            rows.Add(new[] { name, Fps(va), Fps(vb), double.IsNaN(pct) ? "–" : (pct >= 0 ? "▲ " : "▼ ") + Math.Abs(pct).ToString("0.0") + "% " + (c > 0 ? "better" : c < 0 ? "worse" : "same") });
+            colours.Add(c > 0 ? Theme.Accent : c < 0 ? Theme.WarnText : Theme.Sub);
+        };
+        rate("Average FPS", a.Average, b.Average); rate("1% low", a.Low1, b.Low1); rate("0.1% low", a.Low01, b.Low01);
+        Action<string, string, string> plain = (name, va, vb) => { rows.Add(new[] { name, va, vb, "" }); colours.Add(Theme.Sub); };
+        plain("Stutters a minute", PerMinute(run), PerMinute(other));
+        plain("Throttled", Length(run.Throttles.Sum(t => t.Seconds)), Length(other.Throttles.Sum(t => t.Seconds)));
+        plain("GPU limited", Share(a.GpuBound), Share(b.GpuBound));
+        plain("CPU limited", a.FromLoad ? "–" : Share(a.CpuBound), b.FromLoad ? "–" : Share(b.CpuBound));
+        plain("Peak GPU °C", Stat("", run.Run.GpuTemp)[2], Stat("", other.Run.GpuTemp)[2]);
+        plain("Peak CPU °C", Stat("", run.Run.CpuTemp)[2], Stat("", other.Run.CpuTemp)[2]);
+        plain("Length", Length(a.Seconds), Length(b.Seconds));
+
+        Words(g, "A: " + run.Title, 9.5f, Theme.Text, new RectangleF(x, y, w, Theme.S(20)));
+        Words(g, "B: " + other.Title, 9.5f, Theme.Text, new RectangleF(x, y + Theme.S(20), w, Theme.S(20)));
+        y += Theme.S(48);
+        Table(g, x, y, w, new[] { "", "A", "B", "Change" }, rows.ToArray(), colours.ToArray());
+        y += Theme.S(28) * (rows.Count + 1);
+        if (run.Run.App != other.Run.App) { Words(g, "These are different apps, so the figures may not be comparable.", 9f, Theme.WarnText, new RectangleF(x, y + Theme.S(4), w, Theme.S(20))); }
+        y += Theme.S(18);
+        Heading(g, "Frame rate (A dashed, B solid)", x, ref y, w);
+        Lines(g, x, y, w, Theme.S(110), Math.Max(a.Seconds, b.Seconds), run, other);
+    }
+}
+
 // ======================================================================= Settings UI
 // The colours of Kinetik's own windows, menus and hover cards: the theme and accent shared by every Kinetik app
 // (KinetikSuite.Look), picked on the Theme page.
@@ -12691,6 +13275,7 @@ class SettingsForm : Form
             foreach (var p in grp.Value) navList.Controls.Add(NavItem(p));
         }
         nav.Controls.Add(navList); nav.Controls.Add(brand); nav.Controls.Add(version);
+        version.Click += (s, e) => { if (Updates.Available(c.UpdateBeta) != null) ShowPage("About"); };
         KinetikSuite.Look.Current.ScrollBars(navList);
         nav.Paint += (s, e) => { using (var pen = new Pen(Theme.Border, 1)) e.Graphics.DrawLine(pen, nav.Width - 1, 0, nav.Width - 1, nav.Height); };
         nav.Padding = new Padding(0, 0, 1, 0);
@@ -12732,6 +13317,19 @@ class SettingsForm : Form
         int w = Math.Max(ClientSize.Width, needW), h = Math.Max(ClientSize.Height, needH);
         w = Math.Min(w, wa.Width - Theme.S(40)); h = Math.Min(h, wa.Height - Theme.S(60));
         if (w != ClientSize.Width || h != ClientSize.Height) { ClientSize = new Size(w, h); CenterToScreen(); }
+        ShowUpdateNotice();
+        if (c.UpdateAuto) Updates.CheckIfDue(c.UpdateBeta, () => { if (IsDisposed) return; ShowUpdateNotice(); RefreshIfShowing("About"); }, bar);
+    }
+
+    // A newer version shows under the navigation and as a dot on About; clicking the notice opens About.
+    void ShowUpdateNotice()
+    {
+        var newer = Updates.Available(c.UpdateBeta);
+        version.Text = "v" + VersionText + (newer == null ? "" : "\nUpdate to " + newer.Name + " ›");
+        version.ForeColor = newer == null ? Theme.Sub : Theme.Accent;
+        version.Cursor = newer == null ? Cursors.Default : Cursors.Hand;
+        version.Height = Theme.S(newer == null ? 40 : 52);
+        foreach (var l in navItems) l.Invalidate();
     }
 
     // Keeps the page's column (RowW wide) centred when the window is maximised or on a wide monitor,
@@ -12821,6 +13419,8 @@ class SettingsForm : Form
             navIcons[name](g, new RectangleF(13, 9, 16, 16), sel ? Theme.Accent : hot ? Theme.Text : Theme.Sub);
             TextRenderer.DrawText(g, name, l.Font, new Rectangle(40, 0, l.Width - 44, l.Height), sel || hot ? Theme.Text : Theme.Sub,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            if (name == "About" && Updates.Available(c.UpdateBeta) != null)
+                Theme.FillRound(g, new RectangleF(l.Width - Theme.S(18), (l.Height - Theme.S(8)) / 2f, Theme.S(8), Theme.S(8)), Theme.S(4), Theme.Accent);
         };
         l.Click += (s, e) => ShowPage(name);
         navItems.Add(l);
@@ -13603,12 +14203,14 @@ class SettingsForm : Form
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         foreach (var ctl in new Control[] { nav, navList, brand, version }) ctl.BackColor = Theme.Nav;
         foreach (var ctl in new Control[] { right, header, previewPanel, content }) ctl.BackColor = Theme.Bg;
-        version.ForeColor = Theme.Sub;
+        ShowUpdateNotice();
         foreach (Control ctl in navList.Controls) { ctl.BackColor = Theme.Nav; ctl.ForeColor = Theme.Sub; ctl.Invalidate(); }
         if (IsHandleCreated) KinetikSuite.Look.Current.Window(Handle);
         nav.Invalidate(); brand.Invalidate(); header.Invalidate();
         RefreshPage();
     }
+
+    static bool installingUpdate;
 
     void BuildAbout()
     {
@@ -13619,37 +14221,48 @@ class SettingsForm : Form
         list.Controls.Add(new Label { Text = "Kinetik Stats", Font = Theme.UI(16f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = false, Size = new Size(RowW, Theme.S(36)), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, 0, 0, 0) });
         Hint("A lightweight stats overlay for the Windows taskbar.", 28);
         Add(Icons.Info, Theme.Accent, "Version", null, new Label { Text = VersionText, AutoSize = false, Size = new Size(Theme.S(120), Theme.S(24)), TextAlign = ContentAlignment.MiddleRight, ForeColor = Theme.Text, BackColor = Theme.Card, Font = Theme.UI(10f) });
+        var newer = Updates.Available(c.UpdateBeta);
+        bool canInstall = newer != null && newer.ZipUrl != null && newer.ExeSha != null;
+        string folder = Path.GetDirectoryName(Application.ExecutablePath);
+        string where = Program.PortableDir != null ? "the portable copy in " + folder : "Kinetik Stats in " + folder;
         KButton upd = null;
-        Updates.Release newer = null;
-        upd = Btn("Check for updates", (s, e) =>
+        upd = Btn(installingUpdate ? "Installing…" : newer == null ? "Check for updates" : canInstall ? "Install " + newer.Name : "Get version " + newer.Name, (s, e) =>
         {
             if (newer != null)
             {
-                if (newer.ZipUrl == null || newer.ExeSha == null) { Updates.OpenUrl(newer.Url); return; } // older releases: by hand
-                if (MessageBox.Show(this, "Download Kinetik Stats " + newer.Name + " from GitHub and install it?\n\nKinetik Stats checks the download against the checksum in the release notes, replaces its files and restarts.",
+                if (!canInstall) { Updates.OpenUrl(newer.Url); return; } // older releases: by hand
+                if (MessageBox.Show(this, "Download Kinetik Stats " + newer.Name + " from GitHub and install it?\n\nIt replaces " + where + " and restarts. The download is checked against the checksum in the release notes, and the old files are kept in Old Versions.",
                     "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-                upd.Text = "Installing…"; upd.Enabled = false;
+                installingUpdate = true; upd.Text = "Installing…"; upd.Enabled = false;
+                // The bar, not this window, waits for it: closing Settings must not stop the restart.
                 Updates.Install(newer, err =>
                 {
-                    if (upd.IsDisposed) return;
-                    upd.Enabled = true; upd.Text = "Install " + newer.Name;
-                    MessageBox.Show(this, "The update wasn't installed.\n\n" + err, "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }, this);
+                    installingUpdate = false;
+                    if (!IsDisposed) RefreshIfShowing("About");
+                    MessageBox.Show("The update wasn't installed.\n\n" + err, "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }, bar);
                 return;
             }
             upd.Text = "Checking…"; upd.Enabled = false;
             Updates.Check(c.UpdateBeta, (latest, error) =>
             {
+                if (IsDisposed) return;
+                ShowUpdateNotice();
                 if (upd.IsDisposed) return;
                 upd.Enabled = true;
                 if (error != null) upd.Text = "Couldn't check. Try again";
-                else if (Updates.IsNewer(latest)) { newer = latest; upd.Text = latest.ZipUrl != null && latest.ExeSha != null ? "Install " + latest.Name : "Get version " + latest.Name; }
+                else if (Updates.IsNewer(latest)) RefreshIfShowing("About");
                 else upd.Text = "Up to date ✓";
-            }, this);
-        });
-        Add(Icons.Down, Theme.Accent, "Updates", "Looks for a newer version on GitHub, and can install it for you", upd);
+            }, bar);
+        }, newer != null);
+        upd.Enabled = !installingUpdate;
+        Add(Icons.Down, Theme.Accent, newer == null ? "Updates" : "Version " + newer.Name + " is available",
+            newer == null ? "Looks for a newer version on GitHub, and can install it for you"
+                : canInstall ? "Downloads it, replaces " + (Program.PortableDir != null ? "this portable copy" : "this copy") + " and restarts"
+                : "Download it from the release page", upd);
+        Switch(Icons.Down, Theme.Accent, "Check automatically", "UpdateAuto", "Asks GitHub when Settings opens. Installs nothing by itself.");
         Switch(Icons.Star, Theme.Accent, "Include test versions", "UpdateBeta", "Offer early builds marked as test versions on GitHub");
-        Add(Icons.Heart, Theme.Accent, "© Akila Sella Hennedige", "Free software under the GNU General Public License v3", null);
+        Add(Icons.Heart, Theme.Accent, "© Akila Sella Hennedige · Modified by SailHighSea", "Free software under the GNU General Public License v3", null);
     }
 
     // ---- Widget: a desktop panel with its own stats, order and look.
@@ -13871,7 +14484,12 @@ class SettingsForm : Form
         Switch(Icons.List, Theme.Accent, "Session summary", "SessionSummary", "When a game closes: play time, average FPS, 1% low and peak temperatures, saved to a log. Needs the FPS counter.");
         Add(Icons.List, Theme.Accent, "Session log", "Documents\\Kinetik Stats\\Sessions.csv: one line per game session of a minute or more", Btn("Open folder", (s, e) => { Directory.CreateDirectory(GameWatch.DataDir); GameWatch.OpenFolder(GameWatch.DataDir); }));
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F11", "BenchHotkey", "Starts and stops recording a benchmark: every stat, each update, to a CSV file");
-        Add(Icons.Pulse, Theme.Accent, "Benchmarks", "Saved in Documents\\Kinetik Stats\\Benchmarks", Btn("Open folder", (s, e) => { Directory.CreateDirectory(GameWatch.BenchDir); GameWatch.OpenFolder(GameWatch.BenchDir); }));
+        var benchTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
+        benchTools.Controls.Add(Btn("Open report", (s, e) => BenchForm.Open(GameWatch.BenchDir), true));
+        var benchFolder = Btn("Open folder", (s, e) => { Directory.CreateDirectory(GameWatch.BenchDir); GameWatch.OpenFolder(GameWatch.BenchDir); });
+        benchFolder.Margin = new Padding(6, 0, 0, 0);
+        benchTools.Controls.Add(benchFolder);
+        Add(Icons.Pulse, Theme.Accent, "Benchmarks", "Report and compare recordings", benchTools);
 
         Header("Look");
         Add(Icons.Text, Theme.Accent, "Labels", null,

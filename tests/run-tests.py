@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix='kinetik-tests-') as directory:
     if os.name == 'nt':
         csc = Path(os.environ['WINDIR']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
         binary = temp / 'SuiteTests.exe'
-        command = [str(csc), '/nologo', '/define:SUITE_CORE_TEST', '/nowarn:0649', '/target:exe', '/out:' + str(binary), '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', str(support), str(core), str(generated)]
+        command = [str(csc), '/nologo', '/define:SUITE_CORE_TEST', '/nowarn:0649', '/target:exe', '/out:' + str(binary), '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.IO.Compression.dll', str(support), str(core), str(generated)]
         run = [str(binary)]
     else:
         dotnet = shutil.which('dotnet')

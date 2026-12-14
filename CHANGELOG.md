@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+- Benchmarks: a throttling check in the report, and a Game history view of average and 1% low FPS per session with graphics driver changes marked.
+- About, the exe details and the README now say this version is modified by SailHighSea, beside the original copyright. README badges point to SailHighSea/Kinetik.
+- Benchmarks: the report finds stutters, marks them on the frame-rate graph and lists the worst with what else was happening. The comparison shows stutters a minute.
+- Benchmarks: a report window (Settings → Overlay → Open report) with averages, lows, a CPU or GPU limit verdict, frame-rate and frame-time graphs and temperatures, and a two-run comparison. Recording now also collects GPU busy.
+- Updates: Settings now checks by itself (can be turned off) and says when a newer version is out, with a button to download and install it. Portable and renamed copies are replaced where they are, under the same file name.
 - New icon: an orange chip with a bolt on graphite, for the app, tray, taskbar and desktop shortcut. The tray colour choices remain.
 - Updates: "Check for updates" now looks at SailHighSea/Kinetik releases, and says so when there is no full release yet.
 - Test builds show their build number after the version, for example "5.0.4 (b027)".
