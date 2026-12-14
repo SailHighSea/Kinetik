@@ -93,12 +93,22 @@ class Settings
     public bool OverlayShow = false, OverlayLocked = false, OverlayHotkey = true, OverlayText = true;
     public bool OverlayAuto = false;     // show the overlay by itself while a game is in front
     public bool OverlayFollow = true;    // move the overlay to the monitor the game is on
+    public bool OverlayInWindow = true;  // keep it inside a windowed game, scaled to the window
     public bool OverlayCloseWithGame = true; // turn the overlay off when the game it was shown for closes
     public string OverlayBlock = "";     // apps (process names, comma-separated) that never count as a game, so the automatic overlay ignores them
+    public string OverlayGames = "";     // apps picked as games (same format): they count as one even in a window
     public bool SessionSummary = false;  // log and announce a summary when a game closes
     public bool BenchHotkey = true;      // Ctrl+Shift+F11 records every stat to a CSV file
     public string OverlayOrder = DefaultOverlayOrder, OverlayItems = DefaultOverlayItems;
     public int OverlayX = int.MinValue, OverlayY = int.MinValue; // int.MinValue = top-left corner of the main screen
+    public int OverlayAnchor = -1;       // position preset (see OverlayFit.Anchor); -1 = wherever it was dragged
+    public int OverlayLayout = 0;        // 0 = strip, 1 = panel grouped by hardware, 2 = panel as a named list, 3 = analysis graphs
+    public int OverlayFpsSpot = 1;            // Analysis's large frame rate: 0 = left, 1 = centre, 2 = right
+    public bool OverlayCpuBusy = false;       // Analysis also draws CPU busy and shows CPU wait
+    public bool OverlayGpuBusy = false;       // Analysis also draws the estimated GPU busy time
+    public bool GpuBusyOn { get { return AnalysisOn && OverlayGpuBusy; } }
+    public bool OverlayAnalysisStats = false; // Analysis also shows the CPU, GPU and RAM stats switched on under Contents
+    public bool AnalysisOn { get { return (OverlayShow || OverlayAuto) && OverlayLayout == 3; } }
     public int OverlayScale = 100, OverlayOpacity = 60;
 
     // Live dashboard: a window with graphs of every reading, and the same as a web page (Dash, WebDash)
@@ -228,6 +238,7 @@ class Settings
         if (StatsShare.Wants(id)) return true; // a companion app needs it
         if (Dash.Wants(this, id)) return true; // the dashboard is open and shows it
         if (IsOn(id) || (WidgetShow && WidgetIsOn(id)) || ((OverlayShow || OverlayAuto) && OverlayIsOn(id))) return true;
+        if (AnalysisOn && (id == "Fps" || id == "FrameTime")) return true;
         if (AlertTemps && (id == "CpuTemp" || id == "GpuTemp")) return true;
         if (AlertDisk && id == "DiskFree") return true;
         if (AlertPing && id == "Ping") return true;
@@ -432,10 +443,15 @@ class Snapshot
     public double FpsLow = double.NaN, FpsLow01 = double.NaN; // 1% / 0.1% lows over the last 10 seconds
     public double FrameTime = double.NaN;                       // average frame time over the last second, ms
     public double[] FrameGraph = new double[0];                 // worst frame time per slice of the last 3 s, 0-100
+    public double[] FpsHistory = new double[0];                 // frame rate in each tenth of a second of the last 10 s
+    public float[] CpuBusy = new float[0], CpuWait = new float[0]; // and the CPU's split of each, ms (NaN = unknown)
+    public float[] GpuBusy = new float[0];                       // estimated GPU work in each of those frames, ms
+    public float[] Frames = new float[0];                        // every frame time of the last 3 s, for Analysis (float: not shared)
     public double FrameGraphTop = 33.3;                         // frame time in ms that FrameGraph's 100 stands for
     public double Latency = double.NaN;                         // Reflex simulation start → present end, ms
     public int GamePid; public string GameName = "";            // the game in front, if one is
     public Rectangle GameScreen;                                // and the bounds of the monitor it's on
+    public IntPtr GameWindow;                                   // and its window
     public double GpuHotspot = double.NaN, GpuMemTemp = double.NaN, SsdTemp = double.NaN, RamTemp = double.NaN, CpuFan = double.NaN; // CpuFan in rpm
     public string NetAppName = ""; public double NetAppRate = -1;
     public string PublicIp = "", Vpn = null;                    // Vpn: null = not checked, "" = none, else its name
@@ -692,6 +708,8 @@ class FpsMeter
     class Proc
     {
         public readonly Queue<long>[] Times = new Queue<long>[Sources];
+        public readonly Dictionary<int, long> Calling = new Dictionary<int, long>(); // thread → start of its present call
+        public readonly Queue<KeyValuePair<long, long>> Calls = new Queue<KeyValuePair<long, long>>(); // DirectX present calls (start, return)
         public long Last;
         public readonly Dictionary<ulong, long> SimStart = new Dictionary<ulong, long>(); // Reflex frame id → simulation start
         public readonly Queue<KeyValuePair<long, double>> Latency = new Queue<KeyValuePair<long, double>>(); // (time, ms)
@@ -766,7 +784,7 @@ class FpsMeter
     {
         if (trace != ulong.MaxValue) { CloseTrace(trace); trace = ulong.MaxValue; }
         if (session != 0) { StopSession(); session = 0; }
-        baseOn = netOn = false;
+        baseOn = netOn = gpuOn = false;
     }
 
     // Switches the Reflex markers on or off for the running session.
@@ -842,10 +860,20 @@ class FpsMeter
                 sp.SimStart[frame] = ts;
             }
         }
-        else if (provider == unchecked((int)0xca11c036)) { if (id != 42) return; src = 0; }
-        else if (provider == 0x783aca0a) { if (id != 1) return; src = 1; }
+        else if (provider == unchecked((int)0xca11c036)) { if (id == 43) Returned(pid, Marshal.ReadInt32(rec, 8), ts); if (id != 42) return; src = 0; }
+        else if (provider == 0x783aca0a) { if (id == 2) Returned(pid, Marshal.ReadInt32(rec, 8), ts); if (id != 1) return; src = 1; }
         else if (provider == unchecked((int)0x802ec45a))
         {
+            if (id == 178 || id == 180) // queue packet start / stop: hContext, type, sequence
+            {
+                if (len < 16 || data == IntPtr.Zero) return;
+                ulong context = (ulong)Marshal.ReadInt64(data);
+                uint sequence = (uint)Marshal.ReadInt32(data, 12);
+                lock (procs)
+                    if (id == 178) gpu.Start(context, sequence, pid, Marshal.ReadInt32(data, 8), ts);
+                    else gpu.Stop(context, sequence, ts);
+                return;
+            }
             switch (id) { case 166: src = 2; break; case 168: src = 3; break; case 171: src = 4; break; case 184: src = 5; break; case 215: src = 6; break; default: return; }
         }
         else return;
@@ -857,8 +885,29 @@ class FpsMeter
             var q = p.Times[src] ?? (p.Times[src] = new Queue<long>());
             q.Enqueue(ts);
             while (q.Count > 0 && q.Peek() < keep) q.Dequeue();
+            if (src <= 1) { if (p.Calling.Count > 64) p.Calling.Clear(); p.Calling[Marshal.ReadInt32(rec, 8)] = ts; }
             p.Last = Math.Max(p.Last, ts);
         }
+    }
+
+    // A DirectX present call returned to the game.
+    void Returned(int pid, int thread, long ts)
+    {
+        lock (procs)
+        {
+            Proc p; long start;
+            if (!procs.TryGetValue(pid, out p) || !p.Calling.TryGetValue(thread, out start)) return;
+            p.Calling.Remove(thread);
+            p.Calls.Enqueue(new KeyValuePair<long, long>(start, ts));
+            while (p.Calls.Count > 0 && p.Calls.Peek().Key < ts - 10 * Stopwatch.Frequency) p.Calls.Dequeue();
+        }
+    }
+
+    public bool CpuPerFrame(int pid, IList<KeyValuePair<long, double>> frames, out float[] busy, out float[] wait)
+    {
+        KeyValuePair<long, long>[] calls;
+        lock (procs) { Proc p; calls = procs.TryGetValue(pid, out p) ? p.Calls.ToArray() : new KeyValuePair<long, long>[0]; }
+        return KinetikSuite.FrameLog.CpuSplit(calls, frames, Stopwatch.Frequency, out busy, out wait);
     }
 
     // Frames per second over the last second of a queue.
@@ -961,6 +1010,48 @@ class FpsMeter
             double top = Math.Max(1000.0 / 30, worst.Max()); // a 30 fps frame fills a third at most, so spikes stand out
             graph = worst.Select(v => Math.Min(100, v * 100 / top)).ToArray();
             graphTop = top;
+        }
+    }
+
+    // The displayed frame rate over the last 10 seconds, for the Analysis overlay's graph.
+    public double[] ReadHistory(int pid)
+    {
+        long now = Stopwatch.GetTimestamp(), f = Stopwatch.Frequency;
+        lock (procs)
+        {
+            var p = Live(pid, now, f);
+            int src = p == null ? -1 : Source(p, f);
+            return src < 0 ? new double[0] : KinetikSuite.FrameGraphMath.Rates(p.Times[src].ToArray(), f, 100, 10);
+        }
+    }
+
+    readonly KinetikSuite.GpuBusy gpu = new KinetikSuite.GpuBusy(10 * Stopwatch.Frequency);
+    bool gpuOn;
+
+    // Adds or drops the graphics card's queue events, which GPU busy is worked out from. There are a lot of them.
+    public void SetGpu(bool on)
+    {
+        if (session == 0 || on == gpuOn) return;
+        var g = DxgKrnl;
+        EnableTraceEx2(session, ref g, 1, 4, on ? 0x8000001UL : 0x8000000UL, 0, 0, IntPtr.Zero); // "Base" | "Present"
+        gpuOn = on;
+        if (!on) lock (procs) gpu.Clear();
+    }
+
+    public float[] BusyPerFrame(int pid, IList<KeyValuePair<long, double>> frames)
+    {
+        lock (procs) return gpu.PerFrame(pid, frames, Stopwatch.Frequency);
+    }
+
+    // The frames a process presented after the given clock time.
+    public List<KeyValuePair<long, double>> FramesAfter(int pid, long since)
+    {
+        long now = Stopwatch.GetTimestamp(), f = Stopwatch.Frequency;
+        lock (procs)
+        {
+            var p = Live(pid, now, f);
+            int src = p == null ? -1 : Source(p, f);
+            return KinetikSuite.FrameLog.After(src < 0 ? null : p.Times[src].ToArray(), since, f);
         }
     }
 
@@ -1209,6 +1300,7 @@ class Sampler
             try { sensors.ReadExtra(NvidiaChosen ? gpuName : cfg.GpuSource, NvidiaChosen, WantDrives, s); } catch { }
         if (sensors != null && WantBoard) try { s.CpuFan = sensors.ReadBoardFan(); } catch { }
         ReadTrace(s);
+        ReadPickedGame(s);
         ManageWeb(s);
 
         bool wantCpuSensors = c.Wants("CpuTemp") || c.Wants("CpuPower");
@@ -1261,6 +1353,25 @@ class Sampler
     static readonly int OwnPid = Process.GetCurrentProcess().Id;
     // Set by the bar while its hover graph for a network stat is open, so per-app traffic is measured for it.
     public volatile bool NetHover;
+    // The frames of the app in front presented after the given clock time, for the benchmark's per-frame log.
+    public List<KeyValuePair<long, double>> FramesAfter(long since)
+    {
+        var meter = fpsMeter;
+        return meter == null ? new List<KeyValuePair<long, double>>() : meter.FramesAfter((int)fpsPid, since);
+    }
+
+    public bool CpuPerFrame(IList<KeyValuePair<long, double>> frames, out float[] busy, out float[] wait)
+    {
+        var meter = fpsMeter; busy = wait = new float[0];
+        return meter != null && meter.CpuPerFrame((int)fpsPid, frames, out busy, out wait);
+    }
+
+    public float[] BusyPerFrame(IList<KeyValuePair<long, double>> frames)
+    {
+        var meter = fpsMeter;
+        return meter == null || !cfg.GpuBusyOn ? new float[0] : meter.BusyPerFrame((int)fpsPid, frames);
+    }
+
     // Latest per-app network rates (bytes/s, sent + received), for the hover graph.
     public volatile List<KeyValuePair<string, double>> NetApps = new List<KeyValuePair<string, double>>();
     DateTime netAt = DateTime.MinValue;
@@ -1281,19 +1392,31 @@ class Sampler
     void ReadTrace(Snapshot s)
     {
         var c = cfg;
-        bool pacing = c.Wants("FpsLow") || c.Wants("FpsLow01") || c.Wants("FrameTime") || c.Recording;
+        bool pacing = c.Wants("FpsLow") || c.Wants("FpsLow01") || c.Wants("FrameTime") || c.Recording || c.AnalysisOn;
         bool wantBase = c.Wants("BaseFps") || c.Wants("Latency");
         bool wantNet = c.Wants("NetApp") || NetHover;
         bool wantFps = c.Wants("Fps") || pacing || wantBase;
         ReadFps(s, wantFps || wantNet, wantBase);
         if (fpsMeter == null) return;
         fpsMeter.SetNet(wantNet);
+        fpsMeter.SetGpu(c.GpuBusyOn);
         int pid = (int)fpsPid;
         if (pacing)
         {
             double[] graph;
             fpsMeter.ReadPacing(pid, out s.FpsLow, out s.FpsLow01, out s.FrameTime, out graph, out s.FrameGraphTop);
             s.FrameGraph = graph;
+        }
+        if (c.AnalysisOn)
+        {
+            s.FpsHistory = fpsMeter.ReadHistory(pid);
+            var recent = fpsMeter.FramesAfter(pid, Stopwatch.GetTimestamp() - 4 * Stopwatch.Frequency); // events arrive up to a second late
+            long from = recent.Count > 0 ? recent[recent.Count - 1].Key - 3 * Stopwatch.Frequency : 0;
+            var shown = recent.Where(x => x.Key > from).ToList();
+            s.Frames = shown.Select(x => (float)x.Value).ToArray();
+            if (c.GpuBusyOn) s.GpuBusy = fpsMeter.BusyPerFrame(pid, shown);
+            float[] cpuBusy, cpuWait;
+            if (c.OverlayCpuBusy && fpsMeter.CpuPerFrame(pid, shown, out cpuBusy, out cpuWait)) { s.CpuBusy = cpuBusy; s.CpuWait = cpuWait; }
         }
         if (c.Wants("Latency")) s.Latency = fpsMeter.ReadLatency(pid);
 
@@ -1305,7 +1428,7 @@ class Sampler
             if (fg != IntPtr.Zero && GetWindowRect(fg, out r))
             {
                 var b = Screen.FromHandle(fg).Bounds;
-                if (r.L <= b.Left + 2 && r.T <= b.Top + 2 && r.R >= b.Right - 2 && r.B >= b.Bottom - 2) { s.GamePid = pid; s.GameName = fpsApp; s.GameScreen = b; }
+                if (r.L <= b.Left + 2 && r.T <= b.Top + 2 && r.R >= b.Right - 2 && r.B >= b.Bottom - 2) { s.GamePid = pid; s.GameName = fpsApp; s.GameScreen = b; s.GameWindow = fg; }
             }
         }
 
@@ -1326,6 +1449,19 @@ class Sampler
             }
         }
         else netAt = DateTime.MinValue;
+    }
+
+    // An app picked as a game counts while it is in front, whatever its window size. Needs no admin rights.
+    void ReadPickedGame(Snapshot s)
+    {
+        var picked = cfg.OverlayGames;
+        if (s.GamePid != 0 || string.IsNullOrEmpty(picked)) return;
+        var fg = GetForegroundWindow();
+        uint pid;
+        if (fg == IntPtr.Zero || GetWindowThreadProcessId(fg, out pid) == 0 || pid == 0 || (int)pid == OwnPid) return;
+        var name = ProcName((int)pid);
+        if (!KinetikSuite.AppList.Has(picked, name)) return;
+        s.GamePid = (int)pid; s.GameName = name; s.GameScreen = Screen.FromHandle(fg).Bounds; s.GameWindow = fg;
     }
 
     // ---- Public IP (asked of api.ipify.org every 5 minutes, only while that stat is shown) and VPN status.
@@ -3407,6 +3543,7 @@ class StatsBar : Form
     }
     public class Seg
     {
+        public int Row; // overlay only: the row it wraps onto, -1 when not drawn
         public IconFn Icon; public string Label; public Color IconColor; public float LabelW;
         public string Id; public double Act; // what the icon's animation follows
         public List<Part> Parts = new List<Part>();
@@ -4323,6 +4460,8 @@ class GameWatch
     // ---- overlay while gaming
     public bool AutoOverlay { get; private set; }
     public Rectangle GameScreen { get; private set; }
+    public IntPtr GameWindow { get; private set; } // the last game seen in front, while it's still around
+    public int GamePid { get; private set; }
     public bool InGame { get { return (DateTime.UtcNow - lastGameAt).TotalSeconds <= 5; } }
     int suppressedPid;
     int overlayGame; // the game the overlay was on for, so it can close with it
@@ -4344,8 +4483,10 @@ class GameWatch
     // "Not in this app": the app joins the blocked list and stops counting as a game right away.
     public void Block(string name)
     {
-        c.OverlayBlock = KinetikSuite.AppList.Add(c.OverlayBlock, name); c.Save();
+        c.OverlayBlock = KinetikSuite.AppList.Add(c.OverlayBlock, name);
+        c.OverlayGames = KinetikSuite.AppList.Remove(c.OverlayGames, name); c.Save();
         cur = null; AutoOverlay = false; lastGameAt = DateTime.MinValue; overlayGame = 0; suppressedPid = 0;
+        GameWindow = IntPtr.Zero; GamePid = 0;
     }
 
     // ---- sessions
@@ -4368,6 +4509,7 @@ class GameWatch
         {
             lastGameAt = now;
             GameScreen = s.GameScreen;
+            GameWindow = s.GameWindow; GamePid = gamePid;
             if (c.OverlayAuto && gamePid != suppressedPid) AutoOverlay = true;
             if (cur == null || cur.Pid != gamePid)
             {
@@ -4397,6 +4539,7 @@ class GameWatch
             {
                 int gone = cur.Pid;
                 End(cur); cur = null; suppressedPid = 0; AutoOverlay = false; lastGameAt = DateTime.MinValue;
+                GameWindow = IntPtr.Zero; GamePid = 0;
                 if (gone == overlayGame && c.OverlayShow && c.OverlayCloseWithGame) bar.SetOverlay(false);
                 overlayGame = 0;
             }
@@ -4450,7 +4593,7 @@ class GameWatch
     }
 
     // ---- benchmark recording: every sample to a CSV file in Documents\Kinetik\Benchmarks
-    StreamWriter writer; string recordPath; int rows; double recFpsSum; int recFpsCount;
+    StreamWriter writer, frameWriter; long frameStart, frameLast; string recordPath; int rows; double recFpsSum; int recFpsCount;
     public bool IsRecording { get { return writer != null; } }
 
     public void ToggleRecording()
@@ -4467,8 +4610,15 @@ class GameWatch
             writer = SafeFile.Append(recordPath);
             writer.WriteLine("Time,App,FPS,Base FPS,1% low FPS,0.1% low FPS,Frame time ms,Latency ms,CPU %,CPU MHz,CPU °C,CPU W," +
                              "GPU %,GPU °C,GPU hot spot °C,GPU MHz,GPU W,VRAM GB,RAM %,RAM GB");
+            frameWriter = SafeFile.Append(recordPath.Substring(0, recordPath.Length - 4) + " frames.csv");
+            frameWriter.WriteLine("Seconds,App,Frame time ms,GPU busy ms (estimate),CPU busy ms,CPU wait ms");
+            frameStart = frameLast = Stopwatch.GetTimestamp();
         }
-        catch (Exception e) { writer = null; bar.Notify("Couldn't start recording", e.Message, null); return; }
+        catch (Exception e)
+        {
+            if (writer != null) { writer.Dispose(); writer = null; }
+            bar.Notify("Couldn't start recording", e.Message, null); return;
+        }
         rows = 0; recFpsSum = 0; recFpsCount = 0;
         c.Recording = true;
         bar.Notify("Recording benchmark", (c.BenchHotkey ? "Press Ctrl+Shift+F11 again to stop." : "Use the Kinetik Stats menu to stop.") + (Program.IsAdmin ? "" : " FPS needs admin."), null);
@@ -4487,6 +4637,19 @@ class GameWatch
                 s.HasGpu ? n(s.GpuMhz, "0") : "", s.HasGpu ? n(s.GpuPower, "0.0") : "", s.HasGpu ? n(s.VramUsed, "0.00") : "",
                 s.RamLoad.ToString(ci), n(s.RamUsed, "0.00")));
             rows++;
+            var app = Csv(s.GameName != "" ? s.GameName : s.FpsApp);
+            var frames = bar.Sampler.FramesAfter(frameLast);
+            var busy = bar.Sampler.BusyPerFrame(frames);
+            float[] cpuBusy, cpuWait;
+            bar.Sampler.CpuPerFrame(frames, out cpuBusy, out cpuWait);
+            Func<float[], int, string> ms = (a, i) => i < a.Length && !float.IsNaN(a[i]) ? a[i].ToString("0.000", ci) : "";
+            for (int i = 0; i < frames.Count; i++)
+            {
+                var f = frames[i];
+                frameWriter.WriteLine(string.Join(",", ((f.Key - frameStart) / (double)Stopwatch.Frequency).ToString("0.000", ci), app,
+                    f.Value.ToString("0.000", ci), ms(busy, i), ms(cpuBusy, i), ms(cpuWait, i)));
+                frameLast = f.Key;
+            }
             if (!double.IsNaN(s.Fps)) { recFpsSum += s.Fps; recFpsCount++; }
             if (rows % 10 == 0) writer.Flush();
         }
@@ -4498,6 +4661,7 @@ class GameWatch
         if (writer == null) return;
         try { writer.Dispose(); } catch { }
         writer = null;
+        if (frameWriter != null) { try { frameWriter.Dispose(); } catch { } frameWriter = null; }
         c.Recording = false;
         var path = recordPath;
         string text = rows + " samples" + (recFpsCount > 0 ? ", average " + (recFpsSum / recFpsCount).ToString("0") + " fps" : "") + ". Click to open the folder.";
@@ -9451,6 +9615,26 @@ class OverlayForm : Form
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Point p);
+    delegate void WinEventProc(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WinEventProc proc, uint pid, uint thread, uint flags);
+    [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+
+    // Windows says when the front window changes and when the game's window moves or resizes, so the overlay follows
+    // at once instead of waiting for the next sample.
+    WinEventProc winEvent;
+    IntPtr frontHook, moveHook;
+    int movePid;
+    float lineH;
+    List<KinetikSuite.PanelRow> rows = new List<KinetikSuite.PanelRow>(); // the panel layouts' rows
+    float graphH;
+    Rectangle gameArea; // the windowed game's picture area while the overlay is fitted into it, otherwise empty
+    Size homeSize;      // the overlay's full size, which its home position refers to
 
     readonly StatsBar bar;
     readonly Settings c;
@@ -9464,7 +9648,7 @@ class OverlayForm : Form
     List<StatsBar.Seg> segs = new List<StatsBar.Seg>();
     string lastKey;
     int winW, winH;
-    bool dragging, clickThrough;
+    bool dragging, clickThrough, unpinned;
     Point grab;
     Font font, bold; float fontPx, u = 1;
     float iconSz, iconGap, partGap, segGap, pad, barW, barGap;
@@ -9483,7 +9667,7 @@ class OverlayForm : Form
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        clickThrough = c.OverlayLocked;
+        clickThrough = ClickThrough;
         measureG = Graphics.FromImage(measureBmp);
 
         menu.Renderer = new DarkMenuRenderer();
@@ -9511,10 +9695,50 @@ class OverlayForm : Form
         menu.Items.Add("Kinetik Stats settings…", null, (s, e) => bar.OpenSettings(null));
         animTimer.Tick += (s, e) => { animTimer.Interval = 1000 / Math.Max(10, c.AnimFps); AnimFrame(); };
         animTimer.Start();
+        winEvent = OnWinEvent;
+        frontHook = SetWinEventHook(3, 3, IntPtr.Zero, winEvent, 0, 0, 0); // EVENT_SYSTEM_FOREGROUND
+    }
+
+    void OnWinEvent(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time)
+    {
+        if (IsDisposed || !IsHandleCreated || dragging || !c.OverlayInWindow) return;
+        if (ev != 3 && (h != bar.Watch.GameWindow || idObject != 0)) return; // only the game's window itself moving
+        try { Render(false); } catch (Exception e) { Program.Log(e); }
+    }
+
+    // Listens for moves of the current game's window only.
+    void WatchGameWindow()
+    {
+        int pid = c.OverlayInWindow ? bar.Watch.GamePid : 0;
+        if (pid == movePid) return;
+        if (moveHook != IntPtr.Zero) UnhookWinEvent(moveHook);
+        movePid = pid;
+        moveHook = pid == 0 ? IntPtr.Zero : SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, winEvent, (uint)pid, 0, 0); // EVENT_OBJECT_LOCATIONCHANGE
+    }
+
+    // The windowed game to draw inside, if any. "away" is set when that game is minimised or something else is in front.
+    Rectangle GameArea(out bool away)
+    {
+        away = false;
+        var h = bar.Watch.GameWindow;
+        uint pid;
+        if (!c.OverlayInWindow || h == IntPtr.Zero || GetWindowThreadProcessId(h, out pid) == 0 || pid != bar.Watch.GamePid) return Rectangle.Empty;
+        if (IsIconic(h)) { away = true; return Rectangle.Empty; }
+        RECT r; var origin = Point.Empty;
+        if (!GetClientRect(h, out r) || !ClientToScreen(h, ref origin) || r.R <= 0 || r.B <= 0) return Rectangle.Empty;
+        var area = new Rectangle(origin.X, origin.Y, r.R, r.B);
+        if (!KinetikSuite.OverlayFit.Windowed(area, Screen.FromHandle(h).Bounds)) return Rectangle.Empty;
+        uint front;
+        GetWindowThreadProcessId(GetForegroundWindow(), out front);
+        away = front != 0 && front != pid && front != Process.GetCurrentProcess().Id; // our own menu or Settings don't count
+        return area;
     }
 
     // Text labels don't move, so only icons need the per-frame repaint.
-    bool Animated { get { return c.BarAnimate && !c.OverlayText; } }
+    bool Animated { get { return c.BarAnimate && !c.OverlayText && c.OverlayLayout == 0; } }
+    bool Analysis { get { return c.OverlayLayout == 3; } }
+    bool ClickThrough { get { return c.OverlayLocked || Analysis; } } // the graphs cover the game, so clicks must pass
+    int panelW, boxH; // the panel's own size; in Analysis the window is larger than it
 
     void AnimFrame()
     {
@@ -9545,11 +9769,14 @@ class OverlayForm : Form
     protected override void Dispose(bool disposing)
     {
         surface.Dispose();
+        if (frontHook != IntPtr.Zero) { UnhookWinEvent(frontHook); frontHook = IntPtr.Zero; }
+        if (moveHook != IntPtr.Zero) { UnhookWinEvent(moveHook); moveHook = IntPtr.Zero; }
         if (disposing)
         {
             animTimer.Dispose(); menu.Dispose(); brush.Dispose(); measureG.Dispose(); measureBmp.Dispose(); anim.Dispose();
             if (font != null) font.Dispose();
             if (bold != null) bold.Dispose();
+            if (big != null) big.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -9561,18 +9788,26 @@ class OverlayForm : Form
     Point Place()
     {
         var home = new Point(c.OverlayX, c.OverlayY);
+        var size = new Size(winW, winH);
+        int reach = (int)(16 * u);
+        // A preset is worked out afresh from the drawn size, so it stays put as the overlay changes width.
+        if (c.OverlayAnchor >= 0 && c.OverlayAnchor < 6)
+        {
+            var on = !gameArea.IsEmpty ? gameArea
+                   : c.OverlayFollow && bar.Watch.InGame && !bar.Watch.GameScreen.IsEmpty ? bar.Watch.GameScreen : HomeScreen();
+            return KinetikSuite.OverlayFit.Anchor(on, size, c.OverlayAnchor, (int)(8 * u));
+        }
+        if (!gameArea.IsEmpty)
+            return KinetikSuite.OverlayFit.Place(home, homeSize, HomeScreen(), size, gameArea, reach);
         if (!c.OverlayFollow || !bar.Watch.InGame || bar.Watch.GameScreen.IsEmpty) return home;
         var game = bar.Watch.GameScreen;
-        var cur = Screen.FromRectangle(new Rectangle(home, new Size(Math.Max(1, winW), Math.Max(1, winH)))).Bounds;
-        if (cur == game) return home;
-        int reach = (int)(16 * u);
-        int left = home.X - cur.Left, right = cur.Right - (home.X + winW), top = home.Y - cur.Top, bottom = cur.Bottom - (home.Y + winH);
-        int x = Math.Abs(home.X + winW / 2 - (cur.Left + cur.Width / 2)) < reach ? game.Left + (game.Width - winW) / 2
-              : left <= right ? game.Left + left : game.Right - winW - right;
-        int y = top <= bottom ? game.Top + top : game.Bottom - winH - bottom;
-        x = Math.Max(game.Left, Math.Min(game.Right - winW, x));
-        y = Math.Max(game.Top, Math.Min(game.Bottom - winH, y));
-        return new Point(x, y);
+        var cur = HomeScreen();
+        return cur == game ? home : KinetikSuite.OverlayFit.Place(home, size, cur, size, game, reach);
+    }
+
+    Rectangle HomeScreen()
+    {
+        return Screen.FromRectangle(new Rectangle(c.OverlayX, c.OverlayY, Math.Max(1, homeSize.Width), Math.Max(1, homeSize.Height))).Bounds;
     }
 
     // ---- dragging (while unlocked) and the menu
@@ -9588,7 +9823,12 @@ class OverlayForm : Form
         if (dragging)
         {
             var p = Snap(new Point(Cursor.Position.X - grab.X, Cursor.Position.Y - grab.Y));
-            c.OverlayX = p.X; c.OverlayY = p.Y; pos = p; // where it's dropped becomes its home
+            if (p == pos) { base.OnMouseMove(e); return; }
+            if (c.OverlayAnchor >= 0) { c.OverlayAnchor = -1; unpinned = true; } // dragging leaves the preset
+            pos = p;
+            // Where it's dropped becomes its home; inside a windowed game, the matching spot on the screen.
+            var h = gameArea.IsEmpty ? p : KinetikSuite.OverlayFit.Place(p, new Size(winW, winH), gameArea, homeSize, HomeScreen(), (int)(16 * u));
+            c.OverlayX = h.X; c.OverlayY = h.Y;
             SetWindowPos(Handle, IntPtr.Zero, p.X, p.Y, 0, 0, 0x1 | 0x4 | 0x10); // NOSIZE | NOZORDER | NOACTIVATE
         }
         base.OnMouseMove(e);
@@ -9596,15 +9836,16 @@ class OverlayForm : Form
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
-        if (dragging) { dragging = false; c.Save(); }
+        if (dragging) { dragging = false; c.Save(); if (unpinned) { unpinned = false; bar.NotifySettings("Overlay"); } }
         if (e.Button == MouseButtons.Right) menu.Show(Cursor.Position);
         base.OnMouseUp(e);
     }
 
-    // Games usually cover the whole screen, so it snaps to the screen's edges rather than the taskbar-free area.
+    // Games usually cover the whole screen, so it snaps to the screen's edges rather than the taskbar-free area; in a
+    // windowed game, to the window's.
     Point Snap(Point p)
     {
-        var b = Screen.FromPoint(Cursor.Position).Bounds;
+        var b = gameArea.IsEmpty ? Screen.FromPoint(Cursor.Position).Bounds : gameArea;
         int gap = (int)(8 * u), reach = (int)(16 * u);
         if (Math.Abs(p.X - (b.Left + gap)) < reach) p.X = b.Left + gap;
         else if (Math.Abs(p.X + winW - (b.Right - gap)) < reach) p.X = b.Right - gap - winW;
@@ -9640,26 +9881,234 @@ class OverlayForm : Form
 
     public void Render(bool force)
     {
-        if (clickThrough != c.OverlayLocked && IsHandleCreated)
+        if (clickThrough != ClickThrough && IsHandleCreated)
         {
-            clickThrough = c.OverlayLocked;
+            clickThrough = ClickThrough;
             int ex = GetWindowLong(Handle, -20);
             SetWindowLong(Handle, -20, clickThrough ? ex | 0x20 : ex & ~0x20);
         }
-        u = DeviceDpi / 96f * c.OverlayScale / 100f;
-        EnsureFonts();
+        WatchGameWindow();
+        bool away;
+        var area = GameArea(out away);
+        // Automatic mode hides with the game; the always-on overlay goes back to its home position instead.
+        if (away && c.OverlayAuto) { ShowWindow(Handle, 0); return; }
+        gameArea = away || dragging && gameArea.IsEmpty ? Rectangle.Empty : area;
+        float full = DeviceDpi / 96f * c.OverlayScale / 100f;
+        if (Analysis) { RenderAnalysis(full, force); return; }
         Color val = Color.FromArgb(245, 245, 248), dim = Color.FromArgb(160, 160, 170);
-        segs = bar.BuildSegments(bar.Sampler.Snap, val, dim, c.OverlayOrderList(), c.OverlayIsOn, c.OverlayText);
+        segs = bar.BuildSegments(bar.Sampler.Snap, val, dim, c.OverlayOrderList(), c.OverlayIsOn, c.OverlayText || Panel);
+        if (Panel) segs.RemoveAll(s => !s.IsSep && s.Parts.Count > 0 && s.Parts.All(p => KinetikSuite.OverlayPanel.Empty(p.Text, p.Color == c.WarnColor)));
+        if (Panel) segs.RemoveAll(s => s.IsSep);
         if (segs.Count == 0)
             segs.Add(new StatsBar.Seg { Icon = Icons.Gear, IconColor = dim, Parts = { new StatsBar.Part { Text = "Right-click → Overlay settings", Template = "", Color = dim } } });
 
+        Arrange(full, float.MaxValue);
+        homeSize = new Size(winW, winH);
+        if (!gameArea.IsEmpty)
+        {
+            // Shrink with the window's height, then further if it's still too wide, but keep the text readable
+            // (about 10px); past that it wraps onto more rows.
+            float floor = 0.7f / full, k = KinetikSuite.OverlayFit.Scale(gameArea.Height, Screen.FromRectangle(gameArea).Bounds.Height, floor);
+            float room = Math.Max(8, gameArea.Width - 16 * full * k);
+            if (homeSize.Width * k > room) k = Math.Max(Math.Min(1, floor), room / homeSize.Width);
+            // A panel is tall, so it has to fit the window's height too.
+            float tall = gameArea.Height - 16 * full * k;
+            if (Panel && homeSize.Height * k > tall) k = Math.Max(Math.Min(1, floor), tall / homeSize.Height);
+            Arrange(full * k, room);
+        }
+        EnsurePosition();
+
+        var k2 = new StringBuilder();
+        if (!dragging) pos = Place();
+        k2.Append(winW).Append('x').Append(winH).Append(c.OverlayLayout).Append(c.OverlayOpacity).Append(pos.X).Append(',').Append(pos.Y);
+        foreach (var seg in segs)
+        {
+            k2.Append('|').Append(seg.Label).Append(seg.IconColor.ToArgb());
+            foreach (var p in seg.Parts) k2.Append(';').Append(p.Marquee ? p.Full : p.Text).Append(p.Color.ToArgb());
+            if (seg.Bars != null) foreach (var b in seg.Bars) k2.Append(',').Append((int)b);
+        }
+        var key = k2.ToString();
+        if (force || key != lastKey || Animated) Draw();
+        lastKey = key;
+        ShowWindow(Handle, 8); // SW_SHOWNA
+        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10); // back on top, in case the game went topmost
+    }
+
+    // Analysis covers the whole game (window or screen): a large frame rate, graphs along the bottom and, if asked
+    // for, the hardware stats top left.
+    void RenderAnalysis(float full, bool force)
+    {
+        homeSize = new Size(1, 1);
+        winW = winH = 1;
+        u = full;
+        EnsurePosition();
+        var area = !gameArea.IsEmpty ? gameArea
+                 : c.OverlayFollow && bar.Watch.InGame && !bar.Watch.GameScreen.IsEmpty ? bar.Watch.GameScreen : HomeScreen();
+        float k = gameArea.IsEmpty ? 1 : KinetikSuite.OverlayFit.AnalysisScale(gameArea.Height, Screen.FromRectangle(gameArea).Bounds.Height, full);
+        var s = bar.Sampler.Snap;
+        segs = !c.OverlayAnalysisStats ? new List<StatsBar.Seg>()
+             : bar.BuildSegments(s, Color.FromArgb(245, 245, 248), Color.FromArgb(160, 160, 170), c.OverlayOrderList(),
+                   id => c.OverlayIsOn(id) && (id.StartsWith("Cpu") || id.StartsWith("Gpu") || id.StartsWith("Ram")), true);
+        segs.RemoveAll(x => x.IsSep || x.Parts.Count > 0 && x.Parts.All(p => KinetikSuite.OverlayPanel.Empty(p.Text, p.Color == c.WarnColor)));
+        u = full * k;
+        EnsureFonts();
+        iconSz = (float)Math.Round(fontPx * 1.1f); iconGap = fontPx * 0.4f; partGap = fontPx * 0.4f;
+        segGap = fontPx; pad = fontPx * 0.7f;
+        barW = Math.Max(2, fontPx * 0.22f); barGap = Math.Max(1, barW * 0.45f);
+        panelW = boxH = 0;
+        if (segs.Count > 0) ArrangePanel();
+        winW = Math.Max(8, area.Width); winH = Math.Max(8, area.Height);
+        if (!dragging) pos = area.Location;
+
+        var key = new StringBuilder();
+        key.Append(winW).Append('x').Append(winH).Append(',').Append(pos.X).Append(',').Append(pos.Y).Append(c.OverlayOpacity).Append(u).Append(s.FpsStatus).Append(s.Fps.ToString("0.0"));
+        foreach (var v in s.FpsHistory) key.Append(',').Append(v);
+        foreach (var v in s.Frames) key.Append(';').Append(v);
+        key.Append(c.OverlayGpuBusy).Append(c.OverlayFpsSpot);
+        foreach (var v in s.GpuBusy) key.Append('/').Append(v);
+        key.Append(c.OverlayCpuBusy);
+        foreach (var v in s.CpuBusy) key.Append('+').Append(v);
+        foreach (var seg in segs) foreach (var p in seg.Parts) key.Append('|').Append(p.Text).Append(p.Color.ToArgb());
+        if (force || key.ToString() != lastKey) Draw();
+        lastKey = key.ToString();
+        ShowWindow(Handle, 8);
+        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
+    }
+
+    void DrawAnalysis(Graphics g)
+    {
+        var s = bar.Sampler.Snap;
+        float m = (float)Math.Round(14 * u), sh = Math.Max(1, u), fh = font.GetHeight(g);
+        var white = Color.FromArgb(245, 245, 248);
+        var shadow = Color.FromArgb(190, 0, 0, 0);
+        Action<string, Font, Color, float, float> text = (t, f, col, x, y) =>
+        {
+            brush.Color = shadow; g.DrawString(t, f, brush, x + sh, y + sh, Fmt);
+            brush.Color = col; g.DrawString(t, f, brush, x, y, Fmt);
+        };
+        var shade = Color.FromArgb((int)Math.Round(Math.Max(75, c.OverlayOpacity) * 2.55), 10, 10, 14); // dark enough for the lines over bright scenes
+        Action<RectangleF> frame = r =>
+        {
+            using (var b = new SolidBrush(shade)) g.FillRectangle(b, r);
+            using (var p = new Pen(Color.FromArgb(170, 255, 255, 255), Math.Max(1.5f, 1.5f * u))) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+        };
+
+        // the frame rate, at the top where the user put it: games keep their own counters and timers in different places
+        using (var huge = new Font(c.FontName, fontPx * 3.2f, FontStyle.Bold, GraphicsUnit.Pixel))
+        {
+            string now = double.IsNaN(s.Fps) ? "--" : s.Fps.ToString("0.0"), label = s.FpsStatus != "" ? "FPS " + s.FpsStatus : "FPS";
+            float y = c.OverlayFpsSpot == 0 && segs.Count > 0 ? m * 2 + boxH : m; // under the hardware box, not over it
+            text(now, huge, white, KinetikSuite.OverlayFit.Across(winW, Measure(now, huge), m, c.OverlayFpsSpot), y);
+            text(label, bold, white, KinetikSuite.OverlayFit.Across(winW, Measure(label, bold), m, c.OverlayFpsSpot), y + huge.GetHeight(g));
+        }
+
+        // hardware stats, top left
+        if (segs.Count > 0)
+        {
+            var state = g.Save();
+            g.TranslateTransform(m, m);
+            Theme.FillRound(g, new RectangleF(0, 0, panelW, boxH), 6 * u, Color.FromArgb((int)Math.Round(Math.Max(85, c.OverlayOpacity) * 2.55), 10, 10, 14));
+            DrawPanel(g, text);
+            g.Restore(state);
+        }
+
+        // frame rate over the last 10 seconds, along the bottom
+        float scaleW = Measure("8888", font) + partGap;
+        var graph = new RectangleF(m, winH - m - Math.Min(winH * 0.2f, 110 * u), winW - 2 * m - scaleW, Math.Min(winH * 0.2f, 110 * u));
+        frame(graph);
+        double top = KinetikSuite.FrameGraphMath.Ceiling(s.FpsHistory);
+        using (var p = new Pen(Color.FromArgb(60, 255, 255, 255), sh))
+        {
+            for (int i = 1; i < 4; i++) g.DrawLine(p, graph.X, graph.Y + graph.Height * i / 4, graph.Right, graph.Y + graph.Height * i / 4);
+            g.DrawLine(p, graph.X + graph.Width / 2, graph.Y, graph.X + graph.Width / 2, graph.Bottom);
+        }
+        for (int i = 0; i <= 4; i++) text((top * i / 4).ToString("0"), font, white, graph.Right + partGap, graph.Bottom - graph.Height * i / 4 - fh / 2);
+        var line = new List<PointF>();
+        int n = s.FpsHistory.Length;
+        for (int i = 0; i < n; i++)
+            if (!double.IsNaN(s.FpsHistory[i]))
+                line.Add(new PointF(graph.X + graph.Width * i / Math.Max(1, n - 1), graph.Bottom - (float)(Math.Min(top, s.FpsHistory[i]) / top) * graph.Height));
+        if (line.Count > 1)
+            using (var p = new Pen(Color.FromArgb(93, 202, 165), Math.Max(2f, 2 * u)) { LineJoin = LineJoin.Round }) g.DrawLines(p, line.ToArray());
+        string title = "Frame rate (FPS)";
+        text(title, bold, white, graph.Right - Measure(title, bold), graph.Y - fh - 4 * u);
+
+        // frame times over the last 3 seconds, above it on the left, under a two-column key
+        var blue = Color.FromArgb(133, 183, 235);
+        var orange = Color.FromArgb(239, 180, 87);
+        var purple = Color.FromArgb(196, 160, 255);
+        var busy = c.OverlayGpuBusy && s.GpuBusy.Length == s.Frames.Length ? s.GpuBusy : new float[0];
+        var cpu = c.OverlayCpuBusy && s.CpuBusy.Length == s.Frames.Length && s.CpuWait.Length == s.Frames.Length ? s.CpuBusy : new float[0];
+        int count = (int)Math.Max(1, double.IsNaN(s.Fps) ? 60 : s.Fps); // about the last second's frames
+        Func<float[], string> average = a =>
+        {
+            var known = a.Skip(Math.Max(0, a.Length - count)).Where(v => !float.IsNaN(v)).ToList();
+            return known.Count > 0 ? known.Average().ToString("0.0") : "--";
+        };
+        float square = (float)Math.Round(fontPx * 0.65f), indent = square + iconGap;
+        float column = indent + Measure("Frame time", font) + segGap + Measure("888.8", font), between = segGap * 2;
+        var box = new RectangleF(m, graph.Y - fh - 14 * u - 90 * u, Math.Max(Math.Min(winW * 0.45f, 360 * u), column * 2 + between), 90 * u);
+        frame(box);
+        float rowH = fh + 3 * u, ty = box.Y - 6 * u - rowH * (cpu.Length > 0 ? 3 : 2);
+        text("Per frame (ms)", bold, white, box.X, ty);
+        ty += rowH;
+        // one entry of the key: its colour (none for CPU wait), its name, and its figure ending at the column's edge
+        Action<int, Color, string, string> entry = (at, colour, name, value) =>
+        {
+            float x = box.X + at * (column + between);
+            if (colour != Color.Empty) using (var br = new SolidBrush(colour)) g.FillRectangle(br, x, ty + (fh - square) / 2, square, square);
+            text(name, font, white, x + indent, ty);
+            text(value, font, white, x + column - Measure(value, font), ty);
+        };
+        entry(0, blue, "Frame time", double.IsNaN(s.FrameTime) ? "--" : s.FrameTime.ToString("0.0"));
+        if (busy.Length > 0) entry(1, orange, "GPU busy", average(busy));
+        if (cpu.Length > 0)
+        {
+            ty += rowH;
+            entry(0, purple, "CPU busy", average(cpu));
+            entry(1, Color.Empty, "CPU wait", average(s.CpuWait));
+        }
+        DrawFrames(g, s.Frames, busy, orange, cpu, purple, RectangleF.Inflate(box, -2 * u, -4 * u));
+    }
+
+    // Every frame of the last 3 seconds, placed by when it happened, over a faint line at 60 fps.
+    void DrawFrames(Graphics g, float[] frames, float[] busy, Color busyColour, float[] cpu, Color cpuColour, RectangleF box)
+    {
+        double top = 1000.0 / 30;
+        foreach (var f in frames) top = Math.Max(top, f);
+        Func<double, float> height = ms => box.Bottom - (float)(ms / top) * box.Height;
+        using (var pen = new Pen(Color.FromArgb(60, 255, 255, 255), Math.Max(1f, u)))
+            g.DrawLine(pen, box.Left, height(1000.0 / 60), box.Right, height(1000.0 / 60));
+        var points = new List<PointF>(); var work = new List<PointF>(); var thinking = new List<PointF>();
+        double ago = 0;
+        for (int i = frames.Length - 1; i >= 0 && ago <= 3000; i--)
+        {
+            if (busy.Length == frames.Length) work.Add(new PointF(box.Right - (float)(ago / 3000) * box.Width, height(Math.Min(top, busy[i]))));
+            points.Add(new PointF(box.Right - (float)(ago / 3000) * box.Width, height(frames[i])));
+            if (cpu.Length == frames.Length && !float.IsNaN(cpu[i])) thinking.Add(new PointF(box.Right - (float)(ago / 3000) * box.Width, height(Math.Min(top, cpu[i]))));
+            ago += frames[i];
+        }
+        if (points.Count < 2) return;
+        if (work.Count > 1)
+            using (var pen = new Pen(busyColour, Math.Max(1.2f, u * 1.3f)) { LineJoin = LineJoin.Round }) g.DrawLines(pen, work.ToArray());
+        using (var pen = new Pen(Color.FromArgb(133, 183, 235), Math.Max(1.2f, u * 1.3f)) { LineJoin = LineJoin.Round }) g.DrawLines(pen, points.ToArray());
+        // dashed and on top: CPU busy often runs right along the frame time
+        if (thinking.Count > 1)
+            using (var pen = new Pen(cpuColour, Math.Max(1.2f, u * 1.3f)) { LineJoin = LineJoin.Round, DashStyle = DashStyle.Dash }) g.DrawLines(pen, thinking.ToArray());
+    }
+
+    // Measures every part at this scale and arranges them in rows no wider than maxWidth.
+    void Arrange(float scale, float maxWidth)
+    {
+        u = scale;
+        EnsureFonts();
         iconSz = (float)Math.Round(fontPx * 1.1f); iconGap = fontPx * 0.4f; partGap = fontPx * 0.4f;
         segGap = fontPx * 1.0f; pad = fontPx * 0.7f;
         barW = Math.Max(2, fontPx * 0.22f); barGap = Math.Max(1, barW * 0.45f);
-        float w = 0;
+        if (Panel) { ArrangePanel(); return; }
         foreach (var seg in segs)
         {
-            if (seg.IsSep) { seg.W = 1; w += seg.W + segGap; continue; }
+            if (seg.IsSep) { seg.W = 1; continue; }
             float sw = 0;
             if (seg.Label != null) { seg.LabelW = Measure(seg.Label, bold); sw += seg.LabelW + iconGap; }
             else if (seg.Icon != null) sw += iconSz + iconGap;
@@ -9671,31 +10120,143 @@ class OverlayForm : Form
                 sw += p.W + (i > 0 ? partGap : 0);
             }
             seg.W = (float)Math.Ceiling(sw);
-            w += seg.W + segGap;
         }
-        winW = Math.Max(8, (int)Math.Ceiling(w - segGap + pad * 2));
-        winH = (int)Math.Ceiling(Math.Max(fontPx * 1.25f, iconSz) + fontPx * 0.7f);
-        EnsurePosition();
-
-        var k = new StringBuilder();
-        if (!dragging) pos = Place();
-        k.Append(winW).Append('x').Append(winH).Append(c.OverlayOpacity).Append(pos.X).Append(',').Append(pos.Y);
-        foreach (var seg in segs)
+        var rows = KinetikSuite.OverlayFit.Wrap(segs.Select(s => s.W).ToArray(), segs.Select(s => s.IsSep).ToArray(), segGap, maxWidth - pad * 2);
+        float widest = 0, w = 0; int last = 0;
+        for (int i = 0; i < segs.Count; i++)
         {
-            k.Append('|').Append(seg.Label).Append(seg.IconColor.ToArgb());
-            foreach (var p in seg.Parts) k.Append(';').Append(p.Marquee ? p.Full : p.Text).Append(p.Color.ToArgb());
-            if (seg.Bars != null) foreach (var b in seg.Bars) k.Append(',').Append((int)b);
+            segs[i].Row = rows[i];
+            if (rows[i] < 0) continue;
+            if (rows[i] != last) { w = 0; last = rows[i]; }
+            w += (w > 0 ? segGap : 0) + segs[i].W;
+            widest = Math.Max(widest, w);
         }
-        var key = k.ToString();
-        if (force || key != lastKey || Animated) Draw();
-        lastKey = key;
-        ShowWindow(Handle, 8); // SW_SHOWNA
-        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10); // back on top, in case the game went topmost
+        winW = Math.Max(8, (int)Math.Ceiling(widest + pad * 2));
+        lineH = (int)Math.Ceiling(Math.Max(fontPx * 1.25f, iconSz) + fontPx * 0.7f);
+        winH = (int)lineH * (last + 1);
     }
 
 
-
     float Measure(string text, bool isBold) { return Measure(text, isBold ? bold : font); }
+
+    bool Panel { get { return c.OverlayLayout == 1 || c.OverlayLayout == 2; } }
+    Font big; float bigPx;
+
+    // The panel layouts: rows of names and right-aligned values, grouped by hardware or listed.
+    void ArrangePanel()
+    {
+        var ids = segs.Select(s => s.Id).ToArray();
+        rows = c.OverlayLayout == 1 ? KinetikSuite.OverlayPanel.Grouped(ids) : KinetikSuite.OverlayPanel.List(ids);
+        float px = fontPx * 2;
+        if (big == null || px != bigPx || big.Name != bold.Name)
+        {
+            if (big != null) big.Dispose();
+            big = new Font(c.FontName, px, FontStyle.Bold, GraphicsUnit.Pixel); bigPx = px;
+        }
+        foreach (var seg in segs)
+        {
+            float w = seg.Bars != null && !seg.LineGraph ? seg.Bars.Length * (barW + barGap) - barGap : 0;
+            foreach (var p in seg.Parts)
+            {
+                p.W = Math.Max(Measure(p.Text, p.Bold ? bold : font), Measure(p.Template, p.Bold));
+                w += (w > 0 ? partGap : 0) + p.W;
+            }
+            seg.W = (float)Math.Ceiling(w);
+        }
+        lineH = (int)Math.Ceiling(fontPx * 1.5f);
+        graphH = (int)Math.Ceiling(fontPx * 1.8f);
+        float inner = fontPx * 11, height = 0, col0 = 0, col1 = 0, head = 0;
+        foreach (var r in rows)
+        {
+            if (r.Kind != KinetikSuite.PanelRowKind.Summary) continue;
+            head = Math.Max(head, Measure(r.Name, bold));
+            if (r.Item >= 0) col0 = Math.Max(col0, segs[r.Item].W);
+            if (r.Second >= 0) col1 = Math.Max(col1, segs[r.Second].W);
+        }
+        inner = Math.Max(inner, head + col0 + col1 + segGap * 2);
+        foreach (var r in rows)
+        {
+            if (r.Kind == KinetikSuite.PanelRowKind.Named) inner = Math.Max(inner, Measure(r.Name, font) + segGap + segs[r.Item].W);
+            else if (r.Kind == KinetikSuite.PanelRowKind.Full) inner = Math.Max(inner, segs[r.Item].W);
+            else if (r.Kind == KinetikSuite.PanelRowKind.Headline) inner = Math.Max(inner, Measure(segs[r.Item].Parts[0].Text, big) + partGap + Measure(r.Name, bold));
+            height += RowHeight(r);
+        }
+        winW = panelW = Math.Max(8, (int)Math.Ceiling(inner + pad * 2));
+        winH = boxH = (int)Math.Ceiling(height + pad);
+    }
+
+    bool HasGraph(KinetikSuite.PanelRow r)
+    {
+        return r.Kind == KinetikSuite.PanelRowKind.Named && segs[r.Item].LineGraph && segs[r.Item].Bars != null && segs[r.Item].Bars.Length > 1;
+    }
+
+    float RowHeight(KinetikSuite.PanelRow r)
+    {
+        if (r.Kind == KinetikSuite.PanelRowKind.Rule) return (int)Math.Ceiling(fontPx * 0.6f);
+        if (r.Kind == KinetikSuite.PanelRowKind.Headline) return (int)Math.Ceiling(fontPx * 2.4f);
+        return lineH + (HasGraph(r) ? graphH : 0);
+    }
+
+    void DrawPanel(Graphics g, Action<string, Font, Color, float, float> text)
+    {
+        var quiet = Color.FromArgb(154, 163, 178);
+        float top = pad / 2, right = panelW - pad, col1 = 0, fh = font.GetHeight(g);
+        foreach (var r in rows) if (r.Second >= 0) col1 = Math.Max(col1, segs[r.Second].W);
+        // Draws a stat's value so that it ends at x.
+        Action<StatsBar.Seg, float, float> value = (seg, x, y) =>
+        {
+            float sx = x - seg.W;
+            if (seg.Bars != null && !seg.LineGraph)
+            {
+                using (var bg = new SolidBrush(Color.FromArgb(60, seg.BarColor))) using (var fg = new SolidBrush(seg.BarColor))
+                    for (int i = 0; i < seg.Bars.Length; i++)
+                    {
+                        float bx = sx + i * (barW + barGap), h = iconSz * (float)seg.Bars[i] / 100f;
+                        g.FillRectangle(bg, bx, y, barW, iconSz);
+                        g.FillRectangle(fg, bx, y + iconSz - h, barW, h);
+                    }
+                sx += seg.Bars.Length * (barW + barGap) + partGap;
+            }
+            // right-aligned text: the parts' measured widths leave room for their widest value
+            float used = 0;
+            for (int i = 0; i < seg.Parts.Count; i++) used += Measure(seg.Parts[i].Text, seg.Parts[i].Bold ? bold : font) + (i > 0 ? partGap : 0);
+            sx = x - used;
+            for (int i = 0; i < seg.Parts.Count; i++)
+            {
+                var p = seg.Parts[i]; var f = p.Bold ? bold : font;
+                text(p.Text, f, p.Color, sx, y);
+                sx += Measure(p.Text, f) + partGap;
+            }
+        };
+        foreach (var r in rows)
+        {
+            float h = RowHeight(r), y = top + (lineH - fh) / 2;
+            var name = r.Colour >= 0 ? segs[r.Colour].IconColor : quiet;
+            if (r.Kind == KinetikSuite.PanelRowKind.Rule)
+                using (var p = new Pen(Color.FromArgb(50, 255, 255, 255), Math.Max(1, u))) g.DrawLine(p, pad, top + h / 2, right, top + h / 2);
+            else if (r.Kind == KinetikSuite.PanelRowKind.Headline)
+            {
+                var v = segs[r.Item].Parts[0];
+                float by = top + (h - big.GetHeight(g)) / 2;
+                text(v.Text, big, v.Color, pad, by);
+                text(r.Name, bold, name, pad + Measure(v.Text, big) + partGap, by + big.GetHeight(g) - fh * 1.25f);
+            }
+            else if (r.Kind == KinetikSuite.PanelRowKind.Summary)
+            {
+                text(r.Name, bold, name, pad, y);
+                if (r.Second >= 0) value(segs[r.Second], right, y);
+                if (r.Item >= 0) value(segs[r.Item], col1 > 0 ? right - col1 - segGap : right, y);
+            }
+            else if (r.Kind == KinetikSuite.PanelRowKind.Full) value(segs[r.Item], right, y);
+            else
+            {
+                text(r.Name, font, c.OverlayLayout == 1 ? quiet : name, pad, y);
+                value(segs[r.Item], right, y);
+                if (HasGraph(r)) DrawFrameLine(g, segs[r.Item], pad, top + lineH, right - pad, graphH - fontPx * 0.4f, c.WarnColor, Color.FromArgb(160, 160, 170));
+            }
+            top += h;
+        }
+    }
 
     // Frame time as a filled line with a dashed 60 fps guide and a dot on every spike, in the box (x, y, w, h).
     void DrawFrameLine(Graphics g, StatsBar.Seg seg, float x, float y, float w, float h, Color spike, Color guide)
@@ -9724,10 +10285,14 @@ class OverlayForm : Form
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            int alpha = Math.Max(1, (int)Math.Round(c.OverlayOpacity * 2.55)); // ≥ 1 so the strip still catches clicks while unlocked
+            if (Analysis) { DrawAnalysis(g); }
+            else
+            {
+            int alpha = Math.Max(1, (int)Math.Round((Panel ? Math.Max(85, c.OverlayOpacity) : c.OverlayOpacity) * 2.55)); // ≥ 1 so the strip still catches clicks while unlocked
             Theme.FillRound(g, new RectangleF(0, 0, winW, winH), Math.Min(winH / 2f, 6 * u), Color.FromArgb(alpha, 10, 10, 14));
 
-            float rowH = Math.Max(fontPx * 1.25f, iconSz), cy = (winH - rowH) / 2, textY = (winH - font.GetHeight(g)) / 2;
+            float textY = 0, top = 0;
+            int row = 0;
             float x = pad, sh = Math.Max(1, u);
             var shadow = Color.FromArgb(c.OverlayOpacity < 50 ? 170 : 90, 0, 0, 0); // keeps text readable over bright scenes
             Action<string, Font, Color, float> text = (t, f, col, tx) =>
@@ -9735,11 +10300,15 @@ class OverlayForm : Form
                 brush.Color = shadow; g.DrawString(t, f, brush, tx + sh, textY + sh, Fmt);
                 brush.Color = col; g.DrawString(t, f, brush, tx, textY, Fmt);
             };
-            foreach (var seg in segs)
+            if (Panel) DrawPanel(g, (t, f, col, tx, ty) => { textY = ty; text(t, f, col, tx); });
+            else foreach (var seg in segs)
             {
+                if (seg.Row < 0) continue; // a divider at the end of a row
+                if (seg.Row != row) { row = seg.Row; x = pad; }
+                top = row * lineH; textY = top + (lineH - font.GetHeight(g)) / 2;
                 if (seg.IsSep)
                 {
-                    using (var p = new Pen(Color.FromArgb(90, seg.IconColor), Math.Max(1, u))) g.DrawLine(p, x, winH * 0.25f, x, winH * 0.75f);
+                    using (var p = new Pen(Color.FromArgb(90, seg.IconColor), Math.Max(1, u))) g.DrawLine(p, x, top + lineH * 0.25f, x, top + lineH * 0.75f);
                     x += seg.W + segGap;
                     continue;
                 }
@@ -9747,20 +10316,20 @@ class OverlayForm : Form
                 if (seg.Label != null) { text(seg.Label, bold, seg.IconColor, sx); sx += seg.LabelW + iconGap; }
                 else if (seg.Icon != null)
                 {
-                    var ir = new RectangleF(sx, (winH - iconSz) / 2, iconSz, iconSz);
+                    var ir = new RectangleF(sx, top + (lineH - iconSz) / 2, iconSz, iconSz);
                     if (c.BarAnimate) anim.Draw(g, seg.Id, seg.Icon, ir, seg.IconColor, seg.Act, seg.IconColor == c.WarnColor);
                     else seg.Icon(g, ir, seg.IconColor);
                     sx += iconSz + iconGap;
                 }
                 if (seg.Bars != null && seg.LineGraph && seg.Bars.Length > 1)
                 {
-                    float gw = seg.Bars.Length * (barW + barGap) - barGap, gy = (winH - iconSz) / 2;
+                    float gw = seg.Bars.Length * (barW + barGap) - barGap, gy = top + (lineH - iconSz) / 2;
                     DrawFrameLine(g, seg, sx, gy, gw, iconSz, c.WarnColor, Color.FromArgb(160, 160, 170));
                     sx += gw;
                 }
                 else if (seg.Bars != null)
                 {
-                    float by = (winH - iconSz) / 2;
+                    float by = top + (lineH - iconSz) / 2;
                     using (var bg = new SolidBrush(Color.FromArgb(60, seg.BarColor))) using (var fg = new SolidBrush(seg.BarColor))
                         for (int i = 0; i < seg.Bars.Length; i++)
                         {
@@ -9778,6 +10347,7 @@ class OverlayForm : Form
                     sx += p.W;
                 }
                 x += seg.W + segGap;
+            }
             }
         }
         surface.Push(Handle, pos.X, pos.Y);
@@ -12379,6 +12949,21 @@ class SettingsForm : Form
         return b;
     }
 
+    // A small grid of buttons with the current choice highlighted (none when selected is -1).
+    Control Choices(string[] items, int selected, int columns, int width, Action<int> pick)
+    {
+        int w = Theme.S(width), h = Theme.S(30), gap = Theme.S(4), lines = (items.Length + columns - 1) / columns;
+        var grid = new Panel { BackColor = Theme.Card, Size = new Size(columns * (w + gap) - gap, lines * (h + gap) - gap) };
+        for (int i = 0; i < items.Length; i++)
+        {
+            int n = i;
+            var b = Btn(items[i], (s, e) => { pick(n); Apply(); RefreshPage(); }, i == selected);
+            b.SetBounds(i % columns * (w + gap), i / columns * (h + gap), w, h);
+            grid.Controls.Add(b);
+        }
+        return grid;
+    }
+
     Picker Combo(string[] items, int selected, Action<int> changed, int width = 170)
     {
         var cb = new Picker(items, selected, width);
@@ -13223,6 +13808,39 @@ class SettingsForm : Form
         list.Controls.Add(arrangeList);
     }
 
+    // A game is never also on the ignore list, and picking one turns automatic mode on so it has an effect.
+    void AddGame(string name)
+    {
+        c.OverlayGames = KinetikSuite.AppList.Add(c.OverlayGames, name);
+        c.OverlayBlock = KinetikSuite.AppList.Remove(c.OverlayBlock, name);
+        c.OverlayAuto = true;
+        Apply(); RefreshPage();
+    }
+
+    // A menu of the apps with a window open, to pick a game from.
+    void PickGame(Control under)
+    {
+        var running = new List<KeyValuePair<string, string>>(); // process name, window title
+        int own = Process.GetCurrentProcess().Id;
+        foreach (var p in Process.GetProcesses())
+            using (p)
+                try { if (p.Id != own && p.MainWindowHandle != IntPtr.Zero) running.Add(new KeyValuePair<string, string>(p.ProcessName, p.MainWindowTitle)); }
+                catch { } // exited meanwhile, or not allowed to ask
+
+        var menu = new ContextMenuStrip { Renderer = KinetikSuite.Look.Current.MenuRenderer(), ShowImageMargin = false, Font = under.Font };
+        foreach (var app in KinetikSuite.AppList.Pickable(running, c.OverlayGames))
+        {
+            var name = app.Key;
+            var title = app.Value.Length > 50 ? app.Value.Substring(0, 50) + "…" : app.Value;
+            var item = new ToolStripMenuItem((title == "" ? name : name + "  —  " + title).Replace("&", "&&")) { Padding = new Padding(0, 2, 0, 2) };
+            item.Click += (s, e) => BeginInvoke((Action)(() => AddGame(name))); // after the menu closes: adding rebuilds the page
+            menu.Items.Add(item);
+        }
+        if (menu.Items.Count == 0) menu.Items.Add(new ToolStripMenuItem("No other apps with a window") { Enabled = false });
+        menu.Closed += (s, e) => BeginInvoke((Action)menu.Dispose);
+        menu.Show(under, new Point(0, under.Height + 2));
+    }
+
     // ---- Game overlay: an always-on-top strip with its own stats and order, for use while gaming.
     void BuildOverlay()
     {
@@ -13230,14 +13848,48 @@ class SettingsForm : Form
 
         Header("Game overlay");
         Switch(Icons.Gamepad, Theme.Accent, "Show game overlay", "OverlayShow", "Always on. Turns off when \"Show automatically in games\" is on.");
-        Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears only while a fullscreen or borderless game is in front, and hides when you leave it. The hotkey hides or shows it for that game. Needs admin.");
+        Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears only while a fullscreen or borderless game (or one of Your games) is in front, and hides when you leave it. The hotkey hides or shows it for that game. Needs admin, except for Your games.");
         Switch(Icons.Monitor, Theme.Accent, "Move to the game's monitor", "OverlayFollow", "Jumps to the same spot on whichever monitor the game is on, and back afterwards. Needs admin.");
+        Switch(Icons.Monitor, Theme.Accent, "Keep inside the game window", "OverlayInWindow", "In a windowed game it sits inside the window, scales with it and follows it.");
         Switch(Icons.Gamepad, Theme.Accent, "Close with the game", "OverlayCloseWithGame", "Turns the overlay off when the game it was showing for closes. Needs admin.");
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F10", "OverlayHotkey", "Shows or hides the overlay from inside a game");
         Switch(Icons.Mouse, Theme.Accent, "Lock position (click-through)", "OverlayLocked", "Clicks go to the game. Unlock it from the taskbar bar's menu.");
-        Add(Icons.Monitor, Theme.Accent, "Position", "Drag it while unlocked. This moves it back to the top-left corner.", Btn("Reset position", (s, e) => { c.OverlayX = c.OverlayY = int.MinValue; Apply(); }));
+        Add(Icons.Monitor, Theme.Accent, "Position", "Or drag it while unlocked",
+            Choices(new[] { "Top left", "Top centre", "Top right", "Bottom left", "Bottom centre", "Bottom right" }, c.OverlayAnchor, 3, 108, i => c.OverlayAnchor = i));
+        list.Controls[list.Controls.Count - 1].Height = Theme.S(80);
+        Add(Icons.List, Theme.Accent, "Layout", "Analysis: graphs over the game",
+            Choices(new[] { "Strip", "Grouped", "List", "Analysis" }, c.OverlayLayout, 4, 76, i => c.OverlayLayout = i));
+        if (c.OverlayLayout == 3)
+            Add(Icons.Monitor, Theme.Accent, "FPS figure", "Along the top of the game",
+                Choices(new[] { "Left", "Centre", "Right" }, c.OverlayFpsSpot, 3, 76, i => c.OverlayFpsSpot = i));
+        if (c.OverlayLayout == 3)
+            Switch(Icons.Pulse, Theme.Accent, "GPU busy line (estimate)", "OverlayGpuBusy", "How long the graphics card works on each frame. It can read high.");
+        if (c.OverlayLayout == 3)
+            Switch(Icons.Chip, Theme.Accent, "CPU busy line", "OverlayCpuBusy", "CPU work between frames, and the wait to hand one over. DirectX only.");
+        if (c.OverlayLayout == 3)
+            Switch(Icons.Chip, Theme.Accent, "CPU and GPU box", "OverlayAnalysisStats", "Top left: the CPU, GPU and RAM stats switched on under Contents");
         if (!Program.IsAdmin)
             Add(Icons.Monitor, c.GpuColor, "FPS counter needs admin", "Frame rates are read from Windows' graphics events", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
+
+        Header("Your games");
+        Hint("Apps listed here count as a game even in a window: the overlay shows while one is in front. Adding one turns on \"Show automatically in games\".", 48);
+        Add(Icons.Gamepad, Theme.Accent, "Pick a running app", "Lists the apps that have a window open right now", Btn("Choose…", (s, e) => PickGame((Control)s), true));
+        var gameBox = new TextBox { Width = Theme.S(150), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.UI(9.5f) };
+        var gameTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
+        gameBox.Margin = new Padding(0, 0, 8, 0);
+        gameTools.Controls.Add(new FieldBox(gameBox, 150));
+        gameTools.Controls.Add(Btn("Add", (s, e) =>
+        {
+            var n = KinetikSuite.AppList.Clean(gameBox.Text);
+            if (n == "") { gameBox.Focus(); return; }
+            AddGame(n);
+        }));
+        Add(Icons.Gamepad, Theme.Accent, "Add by name", "Its process name, without .exe", gameTools);
+        foreach (var app in KinetikSuite.AppList.Parse(c.OverlayGames))
+        {
+            var name = app;
+            Add(Icons.Gamepad, Theme.Accent, name, "Shows the overlay, windowed or fullscreen", Btn("Remove", (s, e) => { c.OverlayGames = KinetikSuite.AppList.Remove(c.OverlayGames, name); Apply(); RefreshPage(); }));
+        }
 
         Header("Apps the overlay ignores");
         Hint("Apps listed here never count as a game: no automatic overlay and no session log. Add one by process name (e.g. vlc), or right-click the overlay in a game and choose \"Never show in …\".", 48);
@@ -13249,7 +13901,7 @@ class SettingsForm : Form
         {
             var n = KinetikSuite.AppList.Clean(blockBox.Text);
             if (n == "") { blockBox.Focus(); return; }
-            c.OverlayBlock = KinetikSuite.AppList.Add(c.OverlayBlock, n); Apply(); RefreshPage();
+            c.OverlayBlock = KinetikSuite.AppList.Add(c.OverlayBlock, n); c.OverlayGames = KinetikSuite.AppList.Remove(c.OverlayGames, n); Apply(); RefreshPage();
         }, true));
         Add(Icons.Gamepad, Theme.Accent, "Add an app", "Its process name, without .exe", blockTools);
         foreach (var app in KinetikSuite.AppList.Parse(c.OverlayBlock))

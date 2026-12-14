@@ -1,6 +1,7 @@
 // Shared suite support. GPL-3.0-or-later. Synced into each standalone source folder by sync.py.
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -1370,6 +1371,149 @@ namespace KinetikSuite
         public static bool Show(bool manual, bool auto, bool gameInFront) { return auto ? gameInFront : manual; }
     }
 
+    // Fitting the overlay inside a windowed game: where it goes, how much it shrinks and how it wraps.
+    public static class OverlayFit
+    {
+        // True when an area leaves part of the screen uncovered, i.e. the game is in a window.
+        public static bool Windowed(Rectangle area, Rectangle screen)
+        {
+            return !(area.Left <= screen.Left + 2 && area.Top <= screen.Top + 2 && area.Right >= screen.Right - 2 && area.Bottom >= screen.Bottom - 2);
+        }
+        // The spot in "to" that matches "at" in "from": the same distance from the nearer edges, or centred if it was
+        // centred. The sizes differ when the overlay is drawn smaller in one of them. It never leaves "to".
+        public static Point Place(Point at, Size fromSize, Rectangle from, Size toSize, Rectangle to, int reach)
+        {
+            int left = at.X - from.Left, right = from.Right - (at.X + fromSize.Width), top = at.Y - from.Top, bottom = from.Bottom - (at.Y + fromSize.Height);
+            int x = Math.Abs(at.X + fromSize.Width / 2 - (from.Left + from.Width / 2)) < reach ? to.Left + (to.Width - toSize.Width) / 2
+                  : left <= right ? to.Left + left : to.Right - toSize.Width - right;
+            int y = top <= bottom ? to.Top + top : to.Bottom - toSize.Height - bottom;
+            return new Point(Math.Max(to.Left, Math.Min(to.Right - toSize.Width, x)), Math.Max(to.Top, Math.Min(to.Bottom - toSize.Height, y)));
+        }
+        // The Analysis layout shrinks with a small window too, but its text never drops below normal size (or below the
+        // user's chosen size, if that is smaller), because it sits on top of a busy picture.
+        public static float AnalysisScale(int windowHeight, int screenHeight, float full) { return Scale(windowHeight, screenHeight, 1f / Math.Max(0.01f, full)); }
+        // Where something this wide starts across an area: 0 = left, 1 = centre, 2 = right.
+        public static float Across(float areaWidth, float width, float margin, int spot)
+        {
+            return spot == 0 ? margin : spot == 2 ? areaWidth - margin - width : (areaWidth - width) / 2;
+        }
+        // Where a preset puts the overlay: 0-2 are top left, centre and right, 3-5 the same along the bottom.
+        public static Point Anchor(Rectangle to, Size size, int preset, int gap)
+        {
+            int column = preset % 3;
+            int x = column == 0 ? to.Left + gap : column == 1 ? to.Left + (to.Width - size.Width) / 2 : to.Right - gap - size.Width;
+            int y = preset < 3 ? to.Top + gap : to.Bottom - gap - size.Height;
+            return new Point(Math.Max(to.Left, Math.Min(to.Right - size.Width, x)), Math.Max(to.Top, Math.Min(to.Bottom - size.Height, y)));
+        }
+        // How much to shrink for a window this tall on a screen this tall, never below the floor (and never enlarged).
+        public static float Scale(int windowHeight, int screenHeight, float floor)
+        {
+            float k = screenHeight > 0 ? (float)windowHeight / screenHeight : 1;
+            return Math.Max(Math.Min(1, floor), Math.Min(1, k));
+        }
+        // Puts items of these widths into rows no wider than maxWidth and returns each one's row. A divider that would
+        // start or end a row gets -1 (not drawn). An item wider than a whole row still gets a row of its own.
+        public static int[] Wrap(IList<float> widths, IList<bool> dividers, float gap, float maxWidth)
+        {
+            var rows = new int[widths.Count];
+            int row = 0; float used = 0; var waiting = new List<int>(); float waitingWidth = 0;
+            for (int i = 0; i < widths.Count; i++)
+            {
+                if (dividers[i]) { rows[i] = -1; if (used > 0) { waiting.Add(i); waitingWidth += widths[i] + gap; } continue; }
+                if (used > 0 && used + gap + waitingWidth + widths[i] > maxWidth) { row++; used = 0; waiting.Clear(); }
+                foreach (var d in waiting) rows[d] = row;
+                used += (used > 0 ? gap + waitingWidth : 0) + widths[i];
+                rows[i] = row; waiting.Clear(); waitingWidth = 0;
+            }
+            return rows;
+        }
+    }
+
+    public enum PanelRowKind { Headline, Summary, Named, Full, Rule }
+
+    public class PanelRow
+    {
+        public PanelRowKind Kind;
+        public string Name = "";
+        public int Item = -1, Second = -1; // indexes into the ids; Second is a summary row's temperature
+        public int Colour = -1;            // the item whose colour the name takes
+    }
+
+    // What the overlay's two panel layouts show, from the stat ids in the user's order.
+    public static class OverlayPanel
+    {
+        // id → group, name under a group heading, name on its own
+        static readonly string[] Names = {
+            "Fps|FPS|FPS|FPS", "BaseFps|FPS|Base FPS|Base FPS", "FpsLow|FPS|1% low|1% low", "FpsLow01|FPS|0.1% low|0.1% low",
+            "FrameTime|FPS|Frame time|Frame time", "Latency|FPS|Latency|Latency",
+            "Cpu|CPU|Usage|CPU", "CpuTemp|CPU|Temp|CPU temp", "CpuClock|CPU|Clock|CPU clock", "CpuPower|CPU|Power|CPU power",
+            "CpuFan|CPU|Fan|CPU fan", "CpuCores|CPU|Cores|CPU cores",
+            "Gpu|GPU|Usage|GPU", "GpuTemp|GPU|Temp|GPU temp", "GpuHotspot|GPU|Hot spot|GPU hot spot", "GpuMemTemp|GPU|Memory temp|VRAM temp",
+            "GpuClock|GPU|Clock|GPU clock", "GpuFan|GPU|Fan|GPU fan", "GpuVram|GPU|VRAM|VRAM", "GpuVramPct|GPU|VRAM use|VRAM use",
+            "GpuPower|GPU|Power|GPU power",
+            "Ram|RAM|Usage|RAM", "RamTemp|RAM|Temp|RAM temp", "RamGb|RAM|Used|RAM used", "RamCommit|RAM|Committed|Committed",
+            "Up|NET|Upload|Upload", "Down|NET|Download|Download", "NetTotal|NET|Total|Network", "Ping|NET|Ping|Ping", "Wifi|NET|Wi-Fi|Wi-Fi",
+            "NetApp|NET|Top app|Top app", "PublicIp|NET|Public IP|Public IP", "Vpn|NET|VPN|VPN",
+            "Disk|DISK|Activity|Disk", "DiskRead|DISK|Read|Disk read", "DiskWrite|DISK|Write|Disk write", "DiskFree|DISK|Free|Disk free",
+            "SsdTemp|DISK|Temp|Drive temp",
+            "Clock||Time|Time", "Date||Date|Date", "Processes||Processes|Processes", "Uptime||Uptime|Uptime",
+            "PcBattery||Battery|Battery", "BatTime||Time left|Time left", "Batteries||Device|Device" };
+
+        static string[] Find(string id)
+        {
+            foreach (var n in Names) { var p = n.Split('|'); if (p[0] == id) return p; }
+            return null;
+        }
+        // A reading that has no value yet ("-- ms") is left out of the panel, unless it's a warning (a ping timing out).
+        public static bool Empty(string text, bool warning) { return !warning && (text ?? "").StartsWith("--", StringComparison.Ordinal); }
+
+        // One row per stat, named. Anything without a name (now playing, hints) takes the whole row.
+        public static List<PanelRow> List(IList<string> ids)
+        {
+            var rows = new List<PanelRow>();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                var n = Find(ids[i]);
+                rows.Add(n == null ? new PanelRow { Kind = PanelRowKind.Full, Item = i }
+                                   : new PanelRow { Kind = PanelRowKind.Named, Name = n[3], Item = i, Colour = i });
+            }
+            return rows;
+        }
+        // Stats gathered by hardware, groups in the order they first appear: FPS as a headline, CPU, GPU and RAM with
+        // usage and temperature on the group's own line, everything else named underneath.
+        public static List<PanelRow> Grouped(IList<string> ids)
+        {
+            var order = new List<string>(); var members = new Dictionary<string, List<int>>();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                var n = Find(ids[i]);
+                string group = n == null ? "?" + i : n[1];
+                if (!members.ContainsKey(group)) { order.Add(group); members[group] = new List<int>(); }
+                members[group].Add(i);
+            }
+            var rows = new List<PanelRow>();
+            foreach (var group in order)
+            {
+                var items = members[group];
+                if (rows.Count > 0) rows.Add(new PanelRow { Kind = PanelRowKind.Rule });
+                if (group.StartsWith("?", StringComparison.Ordinal)) { rows.Add(new PanelRow { Kind = PanelRowKind.Full, Item = items[0] }); continue; }
+                int lead = -1, temp = -1;
+                if (group == "FPS") lead = items.Find(i => ids[i] == "Fps", -1);
+                else if (group == "CPU" || group == "GPU" || group == "RAM")
+                {
+                    string usage = group == "CPU" ? "Cpu" : group == "GPU" ? "Gpu" : "Ram";
+                    lead = items.Find(i => ids[i] == usage, -1); temp = items.Find(i => ids[i] == usage + "Temp", -1);
+                }
+                if (group == "FPS") { if (lead >= 0) rows.Add(new PanelRow { Kind = PanelRowKind.Headline, Name = "FPS", Item = lead, Colour = lead }); }
+                else if (group != "") rows.Add(new PanelRow { Kind = PanelRowKind.Summary, Name = group, Item = lead, Second = temp, Colour = items[0] });
+                foreach (var i in items)
+                    if (i != lead && i != temp) rows.Add(new PanelRow { Kind = PanelRowKind.Named, Name = Find(ids[i])[2], Item = i, Colour = i });
+            }
+            return rows;
+        }
+        static int Find(this List<int> items, Predicate<int> match, int none) { int at = items.FindIndex(match); return at < 0 ? none : items[at]; }
+    }
+
     // A comma-separated list of process names (no ".exe", any case) kept in one settings string, e.g. the apps the game overlay ignores.
     public static class AppList
     {
@@ -1401,6 +1545,18 @@ namespace KinetikSuite
         {
             name = Clean(name);
             return string.Join(",", Parse(list).Where(x => !string.Equals(x, name, StringComparison.OrdinalIgnoreCase)));
+        }
+        // What the "pick a running app" menu offers, from (process name, window title) pairs: each app once, sorted by
+        // name, without the shell or the apps already listed.
+        public static List<KeyValuePair<string, string>> Pickable(IEnumerable<KeyValuePair<string, string>> running, string listed)
+        {
+            return (running ?? Enumerable.Empty<KeyValuePair<string, string>>())
+                .Select(p => new KeyValuePair<string, string>(Clean(p.Key), (p.Value ?? "").Trim()))
+                .Where(p => p.Key != "" && !string.Equals(p.Key, "explorer", StringComparison.OrdinalIgnoreCase) && !Has(listed, p.Key))
+                .GroupBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderByDescending(p => p.Value.Length > 0).First())
+                .OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
     }
 
@@ -1483,9 +1639,147 @@ namespace KinetikSuite
         }
     }
 
+    // An estimate of how long the graphics card worked on each frame, from the start and finish of the jobs queued for
+    // it. A job runs from when it was queued, or when the one ahead of it in the same queue finished; "wait" and
+    // "signal" jobs hold the queue up without being work. Time when any of a process's queues is working counts once,
+    // which is how Intel's PresentMon counts it.
+    public class GpuBusy
+    {
+        public const int Flip = 3, Wait = 4, Signal = 5, Software = 7; // queue packet types that are not graphics work
+
+        class Queue { public int Pid; public long Free; public readonly List<KeyValuePair<long, long>> Work = new List<KeyValuePair<long, long>>(); }
+        struct Job { public int Pid; public long Start; public bool IsWork; }
+        readonly Dictionary<ulong, Queue> queues = new Dictionary<ulong, Queue>();
+        readonly Dictionary<KeyValuePair<ulong, uint>, Job> waiting = new Dictionary<KeyValuePair<ulong, uint>, Job>();
+        readonly long keep;
+
+        public GpuBusy(long keepTicks) { keep = keepTicks; }
+
+        public void Clear() { queues.Clear(); waiting.Clear(); }
+
+        public void Start(ulong context, uint sequence, int pid, int type, long time)
+        {
+            if (waiting.Count > 4096) waiting.Clear(); // finishes that never arrived
+            waiting[new KeyValuePair<ulong, uint>(context, sequence)] = new Job { Pid = pid, Start = time, IsWork = type != Wait && type != Signal && type != Flip && type != Software };
+        }
+
+        public void Stop(ulong context, uint sequence, long time)
+        {
+            var key = new KeyValuePair<ulong, uint>(context, sequence);
+            Job job;
+            if (!waiting.TryGetValue(key, out job)) return;
+            waiting.Remove(key);
+            Queue q;
+            if (!queues.TryGetValue(context, out q))
+            {
+                if (queues.Count > 512) queues.Clear();
+                queues[context] = q = new Queue();
+            }
+            long from = Math.Max(job.Start, q.Free);
+            q.Free = time; q.Pid = job.Pid;
+            if (!job.IsWork || time <= from) return;
+            q.Work.Add(new KeyValuePair<long, long>(from, time));
+            int old = 0;
+            while (old < q.Work.Count && q.Work[old].Value < time - keep) old++;
+            if (old > 0) q.Work.RemoveRange(0, old);
+        }
+
+        // Milliseconds of work inside each frame (its present time and length in ms); empty when nothing is known.
+        public float[] PerFrame(int pid, IList<KeyValuePair<long, double>> frames, long frequency)
+        {
+            if (frames.Count == 0 || frequency <= 0) return new float[0];
+            long first = frames[0].Key - (long)(frames[0].Value * frequency / 1000);
+            var all = new List<KeyValuePair<long, long>>();
+            foreach (var q in queues.Values)
+                if (q.Pid == pid)
+                    foreach (var w in q.Work) if (w.Value > first) all.Add(w);
+            if (all.Count == 0) return new float[0];
+            all.Sort((x, y) => x.Key.CompareTo(y.Key));
+            var work = new List<KeyValuePair<long, long>> { all[0] }; // overlapping stretches joined
+            foreach (var w in all)
+            {
+                var end = work[work.Count - 1];
+                if (w.Key > end.Value) work.Add(w);
+                else if (w.Value > end.Value) work[work.Count - 1] = new KeyValuePair<long, long>(end.Key, w.Value);
+            }
+            var result = new float[frames.Count];
+            int at = 0;
+            for (int i = 0; i < frames.Count; i++)
+            {
+                long to = frames[i].Key, from = to - (long)(frames[i].Value * frequency / 1000), sum = 0;
+                while (at < work.Count && work[at].Value <= from) at++;
+                for (int j = at; j < work.Count && work[j].Key < to; j++)
+                    sum += Math.Max(0, Math.Min(to, work[j].Value) - Math.Max(from, work[j].Key));
+                result[i] = (float)(sum * 1000.0 / frequency);
+            }
+            return result;
+        }
+    }
+
+    // Single frames from present times in clock ticks.
+    public static class FrameLog
+    {
+        // Splits each frame, as PresentMon does, into CPU busy (from the previous present call returning to this one
+        // starting) and CPU wait (time inside this call). Calls are (start, return) pairs in order; frames are keyed by
+        // their call's start. NaN where a call isn't known; false when none of the frames has one.
+        public static bool CpuSplit(IList<KeyValuePair<long, long>> calls, IList<KeyValuePair<long, double>> frames, long frequency, out float[] busy, out float[] wait)
+        {
+            busy = new float[frames.Count]; wait = new float[frames.Count];
+            bool any = false;
+            int at = 0;
+            for (int i = 0; i < frames.Count; i++)
+            {
+                busy[i] = wait[i] = float.NaN;
+                while (at < calls.Count && calls[at].Key < frames[i].Key) at++;
+                if (frequency <= 0 || at >= calls.Count || calls[at].Key != frames[i].Key) continue;
+                wait[i] = (float)((calls[at].Value - calls[at].Key) * 1000.0 / frequency);
+                if (at > 0) busy[i] = (float)(Math.Max(0, calls[at].Key - calls[at - 1].Value) * 1000.0 / frequency);
+                any = true;
+            }
+            return any;
+        }
+
+        // Each frame presented after "since": its present time and how long it took in ms.
+        public static List<KeyValuePair<long, double>> After(long[] times, long since, long frequency)
+        {
+            var frames = new List<KeyValuePair<long, double>>();
+            if (times == null || frequency <= 0) return frames;
+            for (int i = 1; i < times.Length; i++)
+                if (times[i] > since) frames.Add(new KeyValuePair<long, double>(times[i], (times[i] - times[i - 1]) * 1000.0 / frequency));
+            return frames;
+        }
+    }
+
     // Position of a frame time (ms) on the 0-100 frame graph whose top is `top` ms.
     public static class FrameGraphMath
     {
         public static double Pct(double ms, double top) { return Math.Max(0, Math.Min(100, ms * 100 / Math.Max(1, top))); }
+
+        // Frame rate in each of the last "count" slices, oldest first, from present times in clock ticks. A slice with no
+        // frame in it takes the rate of the long frame covering it; one from before the first frame is NaN.
+        public static double[] Rates(long[] times, long frequency, int count, int perSecond)
+        {
+            var rates = new double[count];
+            int n = times == null ? 0 : times.Length, j = 1;
+            long width = Math.Max(1, frequency / Math.Max(1, perSecond)), end = n > 0 ? times[n - 1] : 0;
+            for (int i = 0; i < count; i++)
+            {
+                long to = end - (count - 1 - i) * width, from = to - width, sum = 0;
+                int frames = 0;
+                while (j < n && times[j] <= from) j++;
+                while (j < n && times[j] <= to) { sum += times[j] - times[j - 1]; frames++; j++; }
+                if (frames == 0 && j < n && times[j - 1] <= from) { sum = times[j] - times[j - 1]; frames = 1; }
+                rates[i] = sum > 0 ? Math.Round(frames * (double)frequency / sum, 1) : double.NaN;
+            }
+            return rates;
+        }
+
+        // The top of the frame-rate graph: the first round step with some room above the fastest slice.
+        public static double Ceiling(IEnumerable<double> rates)
+        {
+            double max = (rates ?? Enumerable.Empty<double>()).Where(r => !double.IsNaN(r) && !double.IsInfinity(r)).DefaultIfEmpty(0).Max();
+            foreach (var step in new double[] { 40, 80, 160, 240, 320, 480 }) if (max * 1.15 <= step) return step;
+            return Math.Ceiling(max * 1.15 / 160) * 160;
+        }
     }
 }

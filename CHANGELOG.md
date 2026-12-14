@@ -1,6 +1,15 @@
 # Changelog
 
 ## [Unreleased]
+- Overlay: position presets (top or bottom, left, centre or right) that stay put as the overlay changes size; dragging leaves the preset. They replace the "Reset position" button.
+- Benchmarks: a second "… frames.csv" file records every frame time while recording.
+- Overlay: optional "CPU busy line" in "Analysis", with CPU wait, split the way Intel's PresentMon does it (DirectX games). Both are also columns in the per-frame log.
+- Overlay: optional "GPU busy line (estimate)" in "Analysis", also added as a column in the per-frame log. It is worked out from Windows' graphics queue events, can read high, and starts off.
+- Overlay: "Analysis" draws every frame of the last 3 seconds in its frame-time box.
+- Overlay: "Analysis" layout. A large frame rate along the top (left, centre or right), a 10-second frame-rate graph along the bottom and a 3-second frame-time box, covering the game window or screen and always click-through. An optional "CPU and GPU box" shows hardware stats top left. Needs admin, like the other FPS readings.
+- Overlay: two panel layouts besides the strip. "Grouped" gathers stats under FPS, CPU, GPU and RAM; "List" names one stat per line. Both use text names, hide readings that have no value yet, and keep a darker background.
+- Overlay: "Keep inside the game window" (on by default). In a windowed game the overlay is placed inside the window, scales with its size, wraps onto more rows in small windows, follows it when moved or resized, and in automatic mode hides as soon as another app is in front.
+- Overlay: "Your games" (Settings → Overlay). Pick a running app, or type its process name, and it counts as a game even in a window: the automatic overlay shows while it is in front (adding one turns that mode on), with no admin rights needed. Session logs and follow/close-with-game apply to it too.
 - PawnIO: the "Get PawnIO" button is now "Install PawnIO". After a confirmation it downloads the official installer from GitHub into an administrator-only temporary folder, runs it only if its signature is trusted and belongs to PawnIO's author, then offers to restart. Failures offer the website instead.
 - Lower memory use (ported from upstream's v5 memory work, staying on .NET 8): the CPU name and rated clock come from the registry, so WMI only loads when something else needs it (the CPU clock reading may differ by a few MHz); the FPS meter no longer keeps closed processes forever; sensor lookups allocate less; memory is trimmed after the game overlay closes or the desktop widget is switched off; non-concurrent GC, GC ConserveMemory and no tiered PGO.
 - Releases: `.github/workflows/release.yml` tests, builds, packages and publishes `KinetikStats.zip` and `KinetikStats-portable.zip` (with checksums). A `v*` tag makes a full release; a push to the `dev` branch makes a pre-release tagged `vX.Y.Z-dev.N`. `.github/` is no longer git-ignored.

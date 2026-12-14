@@ -150,9 +150,11 @@ Turn it on from the bar's right-click menu (**Game overlay**), in **Settings →
 - **Works in:** borderless and windowed games. Exclusive fullscreen owns the whole display, so no overlay can draw over it. Switch the game to borderless (often called "fullscreen windowed") to see it.
 - **Frame generation aware:** **FPS** counts what reaches your screen, and **Base FPS** the frames the game renders itself, so you can see what DLSS or FSR frame generation adds. Base FPS and **render latency** work in games with NVIDIA Reflex.
 - **Stutter you can see:** **1% and 0.1% lows** over the last 10 seconds, and a **frame-time graph** of the last 3 seconds where spikes are stutters.
-- **Shows itself in games:** with **Show automatically in games** on, it appears only while a fullscreen or borderless game is in front and hides when you leave (this replaces the always-on **Show game overlay** switch). Ctrl+Shift+F10 then hides or shows it for that game. With several monitors it **moves to the game's monitor**, and it **closes with the game**. If it appears for something that isn't a game (a video player, say), right-click the overlay and choose **Never show in …**; manage that list under **Apps the overlay ignores** on the Overlay page.
+- **Shows itself in games:** with **Show automatically in games** on, it appears only while a fullscreen or borderless game is in front and hides when you leave (this replaces the always-on **Show game overlay** switch). For a game that runs in a window, add it under **Your games** on the Overlay page (pick it from the running apps, or type its process name): it then counts as a game at any window size, without admin rights. With **Keep inside the game window** on (the default), the overlay sits inside a windowed game, keeps the same corner or centre, shrinks with the window (wrapping onto more rows when it gets small), follows it as it moves and hides as soon as you switch away. Ctrl+Shift+F10 then hides or shows it for that game. With several monitors it **moves to the game's monitor**, and it **closes with the game**. If it appears for something that isn't a game (a video player, say), right-click the overlay and choose **Never show in …**; manage that list under **Apps the overlay ignores** on the Overlay page.
 - **Session summaries:** when a game closes, a notification shows how long you played, the average FPS, the 1% low and the peak GPU temperature. Each session is saved to `Documents\Kinetik Stats\Sessions.csv`.
-- **Benchmarks:** **Ctrl+Shift+F11** records every stat, each update, to a CSV file in `Documents\Kinetik Stats\Benchmarks`, for comparing settings or drivers.
+- **Benchmarks:** **Ctrl+Shift+F11** records every stat, each update, to a CSV file in `Documents\Kinetik Stats\Benchmarks`, for comparing settings or drivers, and every single frame time to a second file ending in `frames.csv`.
+
+- **Position and layout:** pick one of six preset spots (top or bottom; left, centre or right), which also work inside a windowed game, or drag the overlay anywhere. **Layout** is a one-line **Strip**, a **Grouped** panel (FPS in large figures, then CPU, GPU and RAM with their usage and temperature), or a **List** panel with one named stat per line. Panels use text names, hide readings with no value yet, and keep a background of at least 85%. **Analysis** lays graphs over the game: a large frame rate along the top (**FPS figure**: left, centre or right), a 10-second frame-rate graph along the bottom and a 3-second frame-time box, with an optional **CPU and GPU box** top left. A **GPU busy line (estimate)** switch adds how long the graphics card works on each frame; it can read high, so treat it as a guide. A **CPU busy line** switch adds the CPU's time between frames (dashed) and how long it waited to hand each one over, for DirectX games. It is always click-through (change it from Settings or the taskbar bar), ignores the position presets and needs admin.
 
 Everything about the overlay is set on the **Overlay** page in Settings:
 
@@ -285,9 +287,9 @@ While Base FPS or render latency is shown, games with NVIDIA Reflex measure thei
 
 ## Development
 
-- Tools (all in `D:pps`): .NET SDK 8.0.428 (`D:pps\dotnet`), Python 3.12 (`D:pps\Python312`, test runner only), NuGet cache `D:pps
-uget\packages`.
-- Run `. .\scripts\env.ps1`, then `.uild-test.ps1`. It runs `testsun-tests.py` and writes a numbered exe to the git-ignored `test\` folder.
+- Tools (all in `D:\apps`): .NET SDK 8.0.428 (`D:\apps\dotnet`), Python 3.12 (`D:\apps\Python312`, test runner only), NuGet cache `D:\apps\nuget\packages`.
+- PresentMon 2.6.1 console (`D:\apps\presentmon\PresentMon-2.6.1-x64.exe`, MIT, Intel): a reference for checking frame timings and GPU busy. Not built into or shipped with Kinetik.
+- Run `. .\scripts\env.ps1`, then `.\build-test.ps1`. It runs `tests\run-tests.py` and writes a numbered exe to the git-ignored `test\` folder.
 
 ## Releases
 
@@ -316,7 +318,7 @@ On PCs with more than one GPU (for example, a desktop card plus the processor's 
 - The game overlay can't appear over games in exclusive fullscreen. Use borderless or windowed mode.
 - The FPS counter measures the app in front, so it shows `--` on the desktop or in apps that aren't drawing new frames. Browsers draw in a separate process, so they show `--` too.
 - Base FPS and render latency need a game with NVIDIA Reflex. Other games show `--` for them.
-- Showing the overlay automatically, session summaries and moving to the game's monitor recognise games that fill their screen (fullscreen or borderless), not windowed ones.
+- Showing the overlay automatically, session summaries and moving to the game's monitor recognise games that fill their screen (fullscreen or borderless). Windowed games need adding under **Your games** on the Overlay page.
 - The public IP stat asks api.ipify.org for your address every 5 minutes while it's shown. It's off unless you switch it on.
 - Ping uses ICMP, which some networks and servers block. If it always shows the warning colour, try another address such as `8.8.8.8`.
 
