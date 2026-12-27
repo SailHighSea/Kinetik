@@ -13,7 +13,6 @@ A free, open-source game overlay and FPS counter for Windows 11 and 10, with a t
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-555?style=flat-square)](#install)
 [![Built with C# and .NET 8](https://img.shields.io/badge/built_with-C%23_%2B_.NET_8-512bd4?style=flat-square&logo=dotnet&logoColor=white)](docs/DEVELOPMENT.md)
 [![GPL v3 license](https://img.shields.io/badge/license-GPL_v3-f4c430?style=flat-square)](LICENSE)
-[![Add to PkgMngr](https://img.shields.io/badge/Add%20to-PkgMngr-blue)](https://sailhighsea.github.io/PkgMngr/add/?repo=SailHighSea/Kinetik)
 
 <br />
 
@@ -25,7 +24,8 @@ A free, open-source game overlay and FPS counter for Windows 11 and 10, with a t
 <br />
 <br />
 
-<a href="https://github.com/SailHighSea/Kinetik/releases"><img src="https://img.shields.io/badge/Download_Kinetik_Stats-18181b?style=for-the-badge" alt="Download Kinetik Stats" height="40" /></a>
+<a href="https://sailhighsea.github.io/PkgMngr/add/?repo=SailHighSea/Kinetik"><img src="https://img.shields.io/badge/Add%20to-PkgMngr-blue" alt="Add to PkgMngr" height="32" /></a>
+<a href="https://github.com/SailHighSea/Kinetik/releases"><img src="https://img.shields.io/badge/Download-Kinetik%20Stats-blue" alt="Download Kinetik Stats" height="32" /></a>
 
 [Overlay](#game-overlay) · [Install](#install) · [Also included](#also-included) · [Guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
