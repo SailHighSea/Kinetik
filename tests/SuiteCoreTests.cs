@@ -17,6 +17,34 @@ partial class SuiteCoreTests
     static void Reject(Action work, string name)
     { bool failed = false; try { work(); } catch { failed = true; } Check(failed, name); }
     static partial void SourceCases(string root);
+    static string Route(string name) { return SettingsMap.Resolve(name).ToString(); }
+    static void SettingsCases()
+    {
+        // Every page name used before Home existed still opens its page.
+        var old = new[] { "Stats", "Arrange", "Appearance", "Colours", "Widget", "Overlay", "Dashboard", "Screen time", "Timeline", "Crashes", "Theme", "General", "About" };
+        var now = new[] { "Taskbar/Stats", "Taskbar/Arrange", "Taskbar/Appearance", "Taskbar/Colours", "Widget/Setup", "Overlay/Setup", "Dashboard/Window", "This PC/Screen time", "This PC/Timeline", "This PC/Crashes", "Theme/Theme", "General/Startup", "General/About" };
+        Check(old.Select(Route).SequenceEqual(now), "settings: old page names still open their pages");
+        Check(Route("overlay/games") == "Overlay/Games" && Route("This PC") == "This PC/Screen time", "settings: section and section/tab names resolve");
+        Check(Route(null) == "Home" && Route("") == "Home" && Route("nonsense") == "Home" && Route("Overlay/nonsense") == "Overlay/Setup", "settings: unknown names fall back safely");
+        Check(SettingsMap.Sections.All(s => s.Tabs.All(t => Route(s.Key + "/" + t) == s.Key + "/" + t)), "settings: every tab can be reached by its own route");
+        Check(SettingsMap.Matches("ping", "Ping address") && SettingsMap.Matches("PING", "High ping") && !SettingsMap.Matches("ping", "Snapping to edges"), "settings search: matches the start of words only");
+        Check(SettingsMap.Matches("temp cpu", "CPU temperature", "Needs admin") && SettingsMap.Matches("admin", "CPU temperature", "Needs admin") && !SettingsMap.Matches("cpu fan", "CPU temperature"), "settings search: every word must be found, in name or description");
+        Check(!SettingsMap.Matches("", "Ping") && !SettingsMap.Matches("  (.) ", "Ping") && !SettingsMap.Matches(null, "Ping") && !SettingsMap.Matches("ping", new string[] { null }), "settings search: empty or odd input finds nothing");
+        Check(SettingsMap.TaskbarSummary(true, 6, true) == "6 stats, two lines" && SettingsMap.TaskbarSummary(true, 1, false) == "1 stat, one line" && SettingsMap.TaskbarSummary(false, 6, true) == "Off", "settings home: taskbar summary");
+        Check(SettingsMap.OverlaySummary(false, true, 0) == "Automatic in games, top left" && SettingsMap.OverlaySummary(true, false, -1) == "Always on, where you dragged it" && SettingsMap.OverlaySummary(false, false, 3) == "Off", "settings home: overlay summary");
+        Check(SettingsMap.WidgetSummary(true, 0) == "On the desktop" && SettingsMap.WidgetSummary(false, 2) == "Off" && SettingsMap.DashboardSummary(true, false) == "Window on, web off", "settings home: widget and dashboard summaries");
+    }
+    static void PixelCases()
+    {
+        var names = PixelArt.Names.ToList();
+        Check(names.All(n => Enumerable.Range(0, PixelArt.Frames).All(f => { var p = PixelArt.Frame(n, f); return p.Length == 144 && p.Count(a => a >= 110) >= 4; })), "pixel icons: every frame of every icon has a picture");
+        var still = names.Where(n => Enumerable.Range(1, PixelArt.Frames - 1).All(f => PixelArt.Frame(n, f).SequenceEqual(PixelArt.Frame(n, 0)))).ToList();
+        Check(still.Count == 0, "pixel icons: every icon moves" + (still.Count == 0 ? "" : " (still: " + string.Join(", ", still) + ")"));
+        Check(PixelArt.Frame("Chip", 8).SequenceEqual(PixelArt.Frame("Chip", 0)) && PixelArt.Frame("Chip", -1).SequenceEqual(PixelArt.Frame("Chip", 7)), "pixel icons: frame numbers wrap");
+        Check(PixelArt.Frame("no such icon", 0).SequenceEqual(PixelArt.Frame("Dot", 0)) && PixelArt.Frame(null, 0).Length == 144, "pixel icons: unknown names fall back to a dot");
+        Check(PixelArt.Battery(100).Count(a => a == 255) > PixelArt.Battery(50).Count(a => a == 255) && PixelArt.Battery(50).Count(a => a == 255) > PixelArt.Battery(0).Count(a => a == 255) && PixelArt.Battery(250).SequenceEqual(PixelArt.Battery(100)), "pixel icons: battery fill follows the level");
+        Check(Enumerable.Range(0, PixelArt.TrayNames.Length).All(d => PixelArt.Tray(d, 0).Length == 144 && Enumerable.Range(1, 7).Any(f => !PixelArt.Tray(d, f).SequenceEqual(PixelArt.Tray(d, 0)))), "pixel icons: every tray design moves");
+    }
     static int Main()
     {
         var root = Path.Combine(Path.GetTempPath(), "Kinetik-regression-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
@@ -74,6 +102,7 @@ partial class SuiteCoreTests
             Directory.CreateDirectory(Path.Combine(root, ".hidden")); File.WriteAllText(Path.Combine(root, ".hidden", "hidden.md"), "- [ ] hidden");
             Check(!Markdown.Files(root, true).Any(f => f.Contains("Templates") || f.Contains(".hidden")), "template/hidden directories excluded");
 
+            NetworkCases(); SettingsCases(); PixelCases();
             NetworkCases(); SourceCases(root);
             Console.WriteLine("RESULT: " + passed + " checks passed."); return 0;
         }
@@ -174,6 +203,14 @@ partial class SuiteCoreTests
             Check(TraceAccess.StartError(5) == TraceAccess.Denied && TraceAccess.StartError(1450) == "couldn't start (error 1450)", "a refused trace asks for admin, other failures show their code");
             Check(AppRepo.VersionLabel("5.0.4", "KinetikStats-b027.exe") == "5.0.4 (b027)" && AppRepo.VersionLabel("5.0.4-dev.3", "KinetikStats.exe") == "5.0.4-dev.3" && AppRepo.VersionLabel("5.0.4", null) == "5.0.4", "a numbered test build shows its build number");
             Check(AppRepo.Api.Contains("/SailHighSea/Kinetik/") && AppRepo.Web.EndsWith("/SailHighSea/Kinetik"), "updates come from this repository");
+            Check(AppRepo.PkgMngr == "https://github.com/SailHighSea/PkgMngr", "the PkgMngr button opens its repository");
+            var t0 = new DateTime(2026, 1, 1);
+            Check(UpdateSchedule.Tidy(6) == 6 && UpdateSchedule.Tidy(0) == 12 && UpdateSchedule.Tidy(7) == 12, "an unknown update interval becomes 12 hours");
+            Check(UpdateSchedule.Due(t0, default(DateTime), false, 12, false) && !UpdateSchedule.Due(t0.AddHours(5), t0, false, 6, false) && UpdateSchedule.Due(t0.AddHours(6), t0, false, 6, false), "updates are checked at start, then on the interval");
+            Check(!UpdateSchedule.Due(t0.AddMinutes(9), t0, true, 24, false) && UpdateSchedule.Due(t0.AddMinutes(10), t0, true, 24, false) && UpdateSchedule.Due(t0, t0, false, 24, true), "a failed check retries sooner and a channel change asks at once");
+            Check(UpdateSchedule.IsSkipped("v5.0.5", "v5.0.5") && !UpdateSchedule.IsSkipped("v5.0.6", "v5.0.5") && !UpdateSchedule.IsSkipped("v5.0.5", "") && !UpdateSchedule.IsSkipped("v5.0.5", null), "only the skipped version stays hidden");
+            Check(UpdateSchedule.ProgressText("downloading", 1048576, 4194304) == "25%, 1.0 of 4.0 MB" && UpdateSchedule.ProgressText("downloading", 1572864, 0) == "Downloading 1.5 MB" && UpdateSchedule.ProgressText("verifying", 1, 2) == "Checking the download…", "update progress reads as percent and size");
+            Check(UpdateSchedule.Fraction("downloading", 5, 0) == 0 && UpdateSchedule.Fraction("downloading", 9, 3) == 1 && UpdateSchedule.Fraction("starting", 0, 0) == 1, "the progress bar stays in range");
             using (var icon = ChipIcon.Draw(128, ChipIcon.Graphite, ChipIcon.Graphite, ChipIcon.Orange, System.Drawing.Color.White, 1f))
             using (var bare = ChipIcon.Draw(16, System.Drawing.Color.Transparent, System.Drawing.Color.Transparent, ChipIcon.Orange, ChipIcon.Orange, 1f))
                 Check(icon.GetPixel(0, 0).A == 0 && icon.GetPixel(32, 64).ToArgb() == ChipIcon.Orange.ToArgb() && icon.GetPixel(64, 64).ToArgb() == System.Drawing.Color.White.ToArgb()

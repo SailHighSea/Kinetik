@@ -1,522 +1,81 @@
-# Kinetik Stats: taskbar system monitor, FPS counter and game overlay for Windows
+<div align="center">
 
-![Kinetik Stats: the taskbar bar, game overlay, desktop widget and Settings window](screenshots/social-preview.png)
+<img src="icon.png" width="96" alt="Kinetik Stats logo" />
 
-[![Latest release](https://img.shields.io/github/v/release/SailHighSea/Kinetik?label=download)](../../releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/SailHighSea/Kinetik/total)](../../releases)
-[![License: GPL v3](https://img.shields.io/github/license/SailHighSea/Kinetik)](LICENSE)
-![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
+# Kinetik Stats
 
-**Kinetik Stats** is a free, open-source system monitor for the Windows 11 and Windows 10 taskbar, with a game overlay and an FPS counter. It shows live **CPU and GPU temperature, usage, clock speed and power draw**, **RAM**, **network upload and download speed**, **ping**, **disk activity**, and **Bluetooth headphone and controller battery levels**, right next to the system tray.
+### See your FPS and temperatures while you play.
 
-Kinetik Stats is one of the **Kinetik** apps, alongside Kinetik Hub, Calendar, Clock, Dock, Feeds, Focus, Notes and Weather. Up to v3.2 it was called just Kinetik. Updating moves everything to the new name by itself: the exe becomes `KinetikStats.exe`, settings move to `HKCU\Software\KinetikStats`, and run at startup, profiles, screen time, the timeline and the `Documents\Kinetik Stats` folder come along. The first time it runs as administrator it also replaces the old `Kinetik` startup task.
+A free, open-source game overlay and FPS counter for Windows 11 and 10, with a taskbar system monitor built in.
 
-For gaming, its always-on-top **FPS overlay** shows the frame rate with **1% lows**, a **frame-time graph**, **render latency** and the **base frame rate before DLSS or FSR frame generation**, for DirectX, Vulkan and OpenGL games, without hooking into them. There's also a desktop widget with live graphs, notifications when your PC runs hot, and benchmark recording to CSV.
+[![Release](https://img.shields.io/github/v/release/SailHighSea/Kinetik?include_prereleases&style=flat-square&color=007aff&label=release)](https://github.com/SailHighSea/Kinetik/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/SailHighSea/Kinetik/release.yml?style=flat-square&label=build)](https://github.com/SailHighSea/Kinetik/actions/workflows/release.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-555?style=flat-square)](#install)
+[![Built with C# and .NET 8](https://img.shields.io/badge/built_with-C%23_%2B_.NET_8-512bd4?style=flat-square&logo=dotnet&logoColor=white)](docs/DEVELOPMENT.md)
+[![GPL v3 license](https://img.shields.io/badge/license-GPL_v3-f4c430?style=flat-square)](LICENSE)
+[![Add to PkgMngr](https://img.shields.io/badge/Add%20to-PkgMngr-blue)](https://sailhighsea.github.io/PkgMngr/add/?repo=SailHighSea/Kinetik)
 
-Every stat can be switched on or off, reordered, restyled and grouped with dividers. It's a small portable app with no installer.
+<br />
 
-> **About this project:** I originally made this for my own personal use and decided to share it in case anyone else finds it useful. If you run into a bug or have an idea for a feature, please [open an issue](../../issues). I'll do my best to look into it and implement what I can.
+<img src="screenshots/v3.2/overlay-text.png" width="900" alt="The game overlay with text labels: FPS, CPU, GPU, RAM and network readings" />
+<br />
+<br />
+<img src="screenshots/v3.2/overlay-icons.png" width="900" alt="The game overlay with icons" />
 
-![Kinetik Stats on the taskbar, one-line layout with dividers](screenshots/v3.2/bar-one-line.png)
+<br />
+<br />
 
-**Latest version: v5.0.0.** [Download it from Releases](../../releases/latest).
+<a href="https://github.com/SailHighSea/Kinetik/releases"><img src="https://img.shields.io/badge/Download_Kinetik_Stats-18181b?style=for-the-badge" alt="Download Kinetik Stats" height="40" /></a>
 
-## Contents
+[Overlay](#game-overlay) · [Install](#install) · [Also included](#also-included) · [Guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
-- [Features](#features)
-- [Desktop widget](#desktop-widget)
-- [Game overlay](#game-overlay)
-- [Dashboard](#dashboard)
-- [Now playing](#now-playing)
-- [Screen time](#screen-time)
-- [Timeline and Crashes](#timeline-and-crashes)
-- [Themes](#themes)
-- [Notifications](#notifications)
-- [Download and use](#download-and-use)
-- [Settings guide](#settings-guide)
-- [Tips and shortcuts](#tips-and-shortcuts)
-- [CPU temperature](#cpu-temperature)
-- [Requirements](#requirements)
-- [Known limitations](#known-limitations)
-- [Version history](#version-history)
-- [Building from source](#building-from-source)
-- [Feedback](#feedback)
-- [License](#license)
+</div>
 
-## Features
-
-### Stats
-
-Each one can be turned on or off. There are 44 in total.
-
-| Category | What it shows |
-|---|---|
-| Network | Upload speed, download speed, total speed (upload + download), the app using the most network\*, ping to any website or IP address, Wi-Fi signal strength, VPN status, public IP address |
-| CPU | Usage, per-core usage bars, clock speed (GHz), temperature\*, package power\* |
-| Memory | RAM usage %, RAM used / total (GB), committed memory % (includes the page file), RAM temperature\* |
-| GPU (NVIDIA, AMD, Intel) | Usage, temperature, hot spot temperature, memory temperature, clock speed (MHz), fan speed (% or RPM), VRAM used / total (GB), VRAM usage %, power draw. If you have more than one GPU, you can choose which one to show |
-| Gaming\* | FPS of the game or app in front (DirectX, OpenGL and Vulkan), base FPS before DLSS / FSR frame generation, 1% and 0.1% lows, frame time with a graph, render latency |
-| Storage | Disk activity %, read speed, write speed, free space on any drive, drive temperature\* |
-| System | Running processes, uptime, time, date |
-| Batteries | Laptop battery % (with a + while charging), laptop battery time left, and Bluetooth headphones, mice, keyboards and controllers (each with an icon for its device type) |
-
-\* These need the app to run as administrator ([see below](#cpu-temperature)). CPU power also works without admin on most PCs. Base FPS and render latency come from NVIDIA Reflex, which every DLSS frame generation game has. The FPS readings also work without admin for accounts in Windows' **Performance Log Users** group.
-
-### Customisation
-
-The same bar can look very different. Here it is in the compact two-line layout:
-
-![Two-line layout](screenshots/v5.0/bar-two-line.png)
-
-And with text labels instead of icons and dot-style dividers:
-
-![Text labels and dot dividers](screenshots/v3.2/bar-text-labels.png)
-
-
-- **Arrange page:** drag rows to set the left-to-right order. Rows follow the mouse, the others slide out of the way, and the page scrolls by itself when you drag near the edge. You can also use the ▲ / ▼ buttons, or select a row and press **Alt+↑ / Alt+↓**.
-- **Icon picker:** click any stat's icon to choose one of 37 preset icons, **No icon**, or a short **Text label** such as `CPU`, `GPU` or `RAM`.
-- **Per-stat colours:** in the same picker, give any stat or divider its own colour from 15 swatches or any custom colour.
-- **Dividers:** add as many as you like to split stats into groups. Choose from four styles (line, dotted line, dot or blank space) and adjust their height.
-- **Spacing:** sliders for the gap between stats, the gap between icon and value, edge padding, icon size, and line spacing in the two-line layout.
-- **Layout:** one line, or a compact two-line layout that stacks stats in pairs.
-- **Text:** any installed font and size. Monospace fonts keep numbers from jumping around.
-- **Colours:** set colours for each group of icons, the value text, secondary text, the warning colour and the background. Or let the text match your light or dark taskbar automatically.
-- **Background:** a rounded, see-through "pill" behind the stats, with adjustable colour, opacity and corner roundness.
-- **Warning limits:** choose when values turn to the warning colour (CPU / RAM / GPU usage, CPU / GPU temperature, low battery, high ping, low disk space).
-- **Live preview** at the top of the Settings window shows every change as you make it.
-
-## Desktop widget
-
-<img src="screenshots/v3.2/widget.png" alt="The desktop widget in the Mono theme" align="right" width="300">
-
-Alongside the taskbar bar, Kinetik Stats can show a floating panel on your desktop, similar to LibreHardwareMonitor's gadget but more polished. Turn it on from the bar's right-click menu (**Desktop widget**) or in **Settings → Widget**.
-
-- **Grouped and labelled:** stats sit under headings (Processor, Graphics, Memory, Network, Storage, System, Battery), with your CPU and GPU model names next to them
-- **Bars and graphs:** each stat can have a coloured usage bar and a scrolling history graph. CPU cores get a per-thread bar chart.
-- **Four styles:** Bars, Graphs, Bars and graphs, or Minimal
-- **Your look:** dark, light or match-Windows theme, any background colour and opacity, size, width, corner roundness, shadow and an optional title
-- **Placement:** on the desktop behind your windows, as a normal window, or always on top
-- **Moving it:** drag it anywhere. It snaps to screen edges and remembers its position. Lock it in place, or make it click-through so clicks pass to whatever is underneath.
-- **Its own contents:** choose which stats to show and drag them into any order, with optional dividers. Icons, colours and warning limits are shared with the bar.
-- **Graph history:** 30 seconds, 1, 2 or 5 minutes
-- **Right-click the widget** for Widget settings, Lock position and Hide widget
-
-The widget costs nothing while it's switched off. Stats are only measured when the bar or the widget shows them.
-
-<br clear="right">
-
-Everything about the widget is set on the **Widget** page in Settings:
-
-![The Widget page in Settings](screenshots/v5.0/settings-widget.png)
-
-### Quality of life
-
-- Matches a light or dark taskbar automatically
-- Hides itself in fullscreen games, videos and presentations
-- Left-click opens Task Manager
-- Tray icon: click it for Settings, right-click it for the menu (even while the bar is hidden), hover for a CPU / RAM / GPU summary
-- **Hover graphs:** hover over any stat on the bar for its last minute as a graph, its minimum, average and maximum, and the processes using the most CPU, memory, GPU, disk or network
-- **Every monitor:** optionally put the bar on each monitor's taskbar
-- **Profiles:** save setups such as Gaming and Work and switch between them from the right-click menu, or back up every setting to a file
-- **Updates:** Settings tells you when a newer version is out (under the navigation, with a dot on **About**). **Install** downloads it, checks it against the checksum in the release notes, replaces the copy you are running (portable copies in their own folder) and restarts
-- Optional run at startup. When it's running as admin, it's set up as an elevated scheduled task that runs a protected copy in `C:\Program Files\KinetikStats`, so there's no UAC prompt at login.
-- Update interval from 0.5 to 5 seconds
-- Shift the bar left if it overlaps other taskbar icons
-- **About** tab with the version number, a **Check for updates** button and the copyright
-
-### Light on resources
-
-- About 15 MB of memory in use. v1.0 used about 100 MB.
-- Only redraws when something on the bar has actually changed
-- Sensors, performance counters, the Bluetooth battery scan and ping only run while their stats are switched on. The LibreHardwareMonitor sensor library only loads when a stat needs it, and unloads after a minute when nothing does.
-- Hands unused memory back to Windows after startup, after closing Settings or the dashboard, and after the game overlay or desktop widget goes away
+---
 
 ## Game overlay
 
-A slim strip that stays on top of your game so you can watch your stats while you play.
+A slim strip or panel that stays on top of your game. Turn it on with **Ctrl+Shift+F10**, even from inside a game, or in **Settings → Game overlay**.
 
-![The game overlay with text labels](screenshots/v3.2/overlay-text.png)
-
-The same overlay with icons instead of text labels:
-
-![The game overlay with icons](screenshots/v3.2/overlay-icons.png)
-
-Turn it on from the bar's right-click menu (**Game overlay**), in **Settings → Overlay**, or with **Ctrl+Shift+F10**, which also works from inside a game.
-
-- **FPS counter:** shows the frame rate of whichever app is in front. It counts the frames Windows' graphics system reports, the same way PresentMon does, so it works with DirectX 9–12, OpenGL and Vulkan games without hooking into them. It needs Kinetik Stats to run as administrator, or your account to be in Windows' **Performance Log Users** group.
-- **Its own contents:** choose which stats to show and drag them into any order, with optional dividers. The FPS counter can also go on the bar or the widget.
-- **Your look:** text labels (`CPU`, `GPU`, `FPS`…) or icons, size, and background opacity. Text has a soft shadow so it stays readable over bright scenes.
-- **Moving it:** drag it anywhere. It snaps to the screen's edges and top centre. **Lock position** makes it click-through, so your clicks go to the game. Unlock it from the bar's right-click menu.
-- **Works in:** borderless and windowed games. Exclusive fullscreen owns the whole display, so no overlay can draw over it. Switch the game to borderless (often called "fullscreen windowed") to see it.
-- **Frame generation aware:** **FPS** counts what reaches your screen, and **Base FPS** the frames the game renders itself, so you can see what DLSS or FSR frame generation adds. Base FPS and **render latency** work in games with NVIDIA Reflex.
-- **Stutter you can see:** **1% and 0.1% lows** over the last 10 seconds, and a **frame-time graph** of the last 3 seconds where spikes are stutters.
-- **Shows itself in games:** with **Show automatically in games** on, it appears only while a fullscreen or borderless game is in front and hides when you leave (this replaces the always-on **Show game overlay** switch). For a game that runs in a window, add it under **Your games** on the Overlay page (pick it from the running apps, or type its process name): it then counts as a game at any window size, without admin rights. With **Keep inside the game window** on (the default), the overlay sits inside a windowed game, keeps the same corner or centre, shrinks with the window (wrapping onto more rows when it gets small), follows it as it moves and hides as soon as you switch away. Ctrl+Shift+F10 then hides or shows it for that game. With several monitors it **moves to the game's monitor**, and it **closes with the game**. If it appears for something that isn't a game (a video player, say), right-click the overlay and choose **Never show in …**; manage that list under **Apps the overlay ignores** on the Overlay page.
-- **Session summaries:** when a game closes, a notification shows how long you played, the average FPS, the 1% low and the peak GPU temperature. Each session is saved to `Documents\Kinetik Stats\Sessions.csv`.
-- **Benchmarks:** **Ctrl+Shift+F11** records every stat, each update, to a CSV file in `Documents\Kinetik Stats\Benchmarks`, for comparing settings or drivers, and every single frame time to a second file ending in `frames.csv`.
-- **Benchmark report:** **Settings → Overlay → Sessions and benchmarks → Open report** shows a recording's average, 1% and 0.1% lows, whether the graphics card or the processor limited it, a frame-rate graph, a frame-time histogram and temperatures. **Compare with…** puts two recordings side by side. The verdict is a guide: GPU busy is an estimate, and a frame limiter inside the game can look like a processor limit. It also finds **stutters** (frames taking at least twice as long as those around them), marks them on the graph and lists the worst with what else was happening, such as a busy processor, a falling clock or a jump in RAM. These are hints, not proof of the cause. A **throttling** check lists stretches where the frame rate fell while a chip was very hot or slowed at its highest power. **Game history** graphs each game's average and 1% low from session to session, with graphics driver changes from the Timeline marked.
-
-- **Position and layout:** pick one of six preset spots (top or bottom; left, centre or right), which also work inside a windowed game, or drag the overlay anywhere. **Layout** is a one-line **Strip**, a **Grouped** panel (FPS in large figures, then CPU, GPU and RAM with their usage and temperature), or a **List** panel with one named stat per line. Panels use text names, hide readings with no value yet, and keep a background of at least 85%. **Analysis** lays graphs over the game: a large frame rate along the top (**FPS figure**: left, centre or right), a 10-second frame-rate graph along the bottom and a 3-second frame-time box, with an optional **CPU and GPU box** top left. A **GPU busy line (estimate)** switch adds how long the graphics card works on each frame; it can read high, so treat it as a guide. A **CPU busy line** switch adds the CPU's time between frames (dashed) and how long it waited to hand each one over, for DirectX games. It is always click-through (change it from Settings or the taskbar bar), ignores the position presets and needs admin.
-
-Everything about the overlay is set on the **Overlay** page in Settings:
-
-![The Overlay page in Settings](screenshots/v5.0/settings-overlay.png)
-
-## Dashboard
-
-A full-screen view of everything Kinetik Stats measures, as a window or a web page. Both are off by default, and the extra readings are only measured while the window is open or a browser is showing the page.
-
-- **Dashboard window:** cards for CPU, GPU, memory, network, disk, temperatures, power, game FPS, CPU cores and system, each with the current reading, average, peak and a graph of the last 1–10 minutes. Open it from the right-click menu, **Ctrl+Shift+F9** or `KinetikStats.exe --dashboard`. The grid fits the window and scales its text, gauges and graphs to match.
-- **Web dashboard:** a phone-first page for watching your stats while you game, in a browser on this PC or, if you allow it, other devices on your network. It shows every stat as a tile, in pages you build on the device itself (Game, Network and All to start): tap the pencil to add, remove and reorder tiles, set columns per page, rename or add pages, and swipe between them. Settings has the theme, graph span, text size, row height, graphs on/off, keep screen on (needs HTTPS in most browsers) and full screen. Layout is saved per device, so the Layout editor only affects the window. Every request needs the secret key in the link shown in Settings, and **New link** replaces it. Profiles and backups leave the key out.
-- **Layout editor:** **Settings → Dashboard → Layout** reorders cards and their stats and switches them on or off. All 44 stats are available.
-- **Themes:** Modern, plus Terminal, Amber terminal and Yellow terminal looks.
-
-<img src="screenshots/v5.0/web-dashboard.png" alt="The web dashboard on a phone, in the Yellow terminal theme" width="300">
-
-## Now playing
-
-Shows what's playing in Spotify, browsers and media players, with its cover art, read from Windows' media controls. By default it sits on its own in the taskbar's left corner, and it can also join the bar, the widget and the game overlay.
-
-- Click to play or pause, middle-click for the next track, and scroll to change track
-- Hover for a card with the cover, artist, album, progress and playback buttons
-- Long titles scroll instead of being cut short
-
-## Screen time
-
-How long you used each app, day by day, and what each one asked of your PC. Open it from **Settings → Screen time**.
-
-- **Today, yesterday, the last 7 or 30 days, or any earlier day:** total screen time, first and last use, the most used app, the busiest hour (or day), unlocks and how many apps you used
-- **Hour by hour** for a day, or **day by day** for a range, as a bar chart. Hover a bar for its time.
-- **Apps:** each app with its icon and how long it was in front, plus the processor time, average memory and disk reads and writes it used, in front or in the background. Sort by any of them.
-- **How it counts:** Kinetik Stats notes the app in front every 5 seconds. After 5 minutes without keyboard or mouse input it stops counting, unless a video or game fills the screen, and it doesn't count while the PC is locked. Processor, memory and disk use are added up for every app once a minute.
-- **What's kept:** app names and their exe paths only, never window titles or what's on screen. One small file a day in `%LocalAppData%\KinetikStats\ScreenTime`, deleted after 400 days. Switch it off or clear it on the same page.
-
-## Timeline and Crashes
-
-Two pages in Settings that help answer "what changed?" and "why did that crash?". Everything stays on your PC.
-
-- **Timeline:** what was installed, updated, removed or switched on, day by day: apps, Windows updates, graphics, audio and network drivers, apps that start with Windows, BIOS, memory, drives, the power plan, Game Mode, hardware-accelerated GPU scheduling and Memory integrity. A **This PC now** card sums up the current Windows version, graphics driver, BIOS, memory and power plan, with when each last changed. Filter by kind or search.
-  - Windows updates and Windows Installer apps come from Windows' own logs, with their exact time. Everything else is noticed by comparing a small snapshot of the PC (in `%LocalAppData%\KinetikStats\Timeline.json`) when Kinetik Stats starts and every 3 hours, so its time is approximate (shown with a `~`). Turn it off with **Notice changes** on the same page.
-- **Crashes:** app crashes, apps that stopped responding, graphics driver resets, blue screens, sudden shutdowns and hardware (WHEA) errors from the last 60 days, read from Windows' event logs. Click one for what it means in plain words, what to try, and what changed on the PC in the 3 days before. A crash inside a graphics driver or an overlay (Steam, Discord, RivaTuner, OBS) says so. Neither page needs admin rights.
-
-## Themes
-
-**Settings → Theme** sets how Kinetik Stats' own windows, menus and hover cards look: **Match Windows**, Graphite, OLED black, Midnight, Nord, Mocha, Forest, Light or Paper, with a Sky, Violet, Mint, Amber, Rose or Coral accent, or your Windows accent colour. The title bar follows the theme too.
-
-The theme is shared by every Kinetik app (the Hub, Calendar, Clock, Dock, Feeds, Focus, Notes and Weather), so picking it once changes them all. Each app's right-click menu also has **App theme**.
-
-![The Theme page in Settings](screenshots/v5.0/settings-theme.png) Widgets keep their own themes, which now include **OLED black** and **Mocha**, plus **Match app theme**, which follows the app theme and accent colour.
-
-## Notifications
-
-Kinetik Stats can tell you when something needs attention, using Windows' own notifications (so Focus assist and Do not disturb apply). Pick them in **Settings → General → Notifications**:
-
-- the CPU or GPU staying above its warning temperature for 30 seconds
-- a Bluetooth device's battery, or the laptop's, dropping below its warning level
-- the free-space drive running low
-- ping staying high or timing out (off by default)
-
-## Download and use
-
-1. Download `KinetikStats.zip` from the [Releases](../../releases/latest) page and extract it to a folder of your choice. It contains `KinetikStats.exe`. Kinetik Stats needs the free [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0) from Microsoft; Windows offers to get it the first time if it's missing.
-2. Run `KinetikStats.exe`. The bar appears on your taskbar next to the tray icons.
-3. **Right-click** the bar and choose **Settings…** to customise it, or **Arrange stats…** to go straight to the order and icons.
-
-It's portable, with no installer: one exe, with the LibreHardwareMonitor library that reads CPU temperature and AMD / Intel GPUs built in. (If you turn on Run at startup as administrator, Kinetik Stats copies itself to `C:\Program Files\KinetikStats`, so the elevated startup task runs a copy only admins can change.) Settings are saved in the registry at `HKCU\Software\KinetikStats`.
-
-**Updating:** when a newer version is out, Settings says so; **Settings → About → Install** downloads it, replaces the exe you are running and restarts. Or right-click the bar, choose **Exit**, extract the new zip over your old folder (replacing `KinetikStats.exe`) and run it again. Your settings carry over. The `lib` folder earlier versions needed can be deleted.
-
-Windows SmartScreen may warn you because the exe isn't code-signed. Click **More info → Run anyway**.
-
-## Settings guide
-
-| Page | What's on it |
+| | |
 |---|---|
-| **Stats** | Switch each stat on or off, grouped by Network, Processor, Memory, Graphics, Storage, System and Batteries. Also: the ping address, which GPU to show, which drive to measure free space on, and whether to show Bluetooth device names. |
-| **Arrange** | The order of everything on the bar. Drag rows, click an icon to change it or its colour, **+ Add divider**, remove dividers with ✕, and **Reset order**. Turn off **Show switched-off stats** to list only what's on your taskbar. |
-| **Appearance** | Font and size, one or two lines, spacing sliders (with **Reset spacing**), divider style and height, hover graphs, animated icons and their frame rate, and the background pill's opacity and corner roundness. |
-| **Colours** | Match the taskbar theme, text and warning colours, a colour for each icon group, and the background colour. |
-| **Overlay** | Turn the game overlay on, show it automatically in games, move it to the game's monitor, close it with the game, the Ctrl+Shift+F10 hotkey, lock (click-through), position, session summaries, benchmark recording (Ctrl+Shift+F11), text labels or icons, size, background opacity, and its own **Contents** list. |
-| **Dashboard** | Turn the dashboard window and web dashboard on, share the web dashboard on your network, **New link**, theme, graph length, and the **Layout** editor for cards and their stats. |
-| **Widget** | Turn the desktop widget on, and set its placement, lock, click-through and snapping, style, theme, colours, size, width, roundness, shadow, animated icons, title, headings and graph history. Its **Contents** list works like the Arrange page. |
-| **Screen time** | Screen time for a day or a range, hour-by-hour or day-by-day chart, apps by screen time, processor, memory or disk, **Keep screen time** and **Clear history**. |
-| **Timeline** | What changed on this PC, day by day, a **This PC now** summary, filters, search, **Check now**, and **Notice changes**. |
-| **Crashes** | Crashes, freezes, driver resets, blue screens, sudden shutdowns and hardware errors from the last 60 days, each explained, plus a link to Windows' Reliability Monitor. |
-| **Theme** | The theme and accent colour of every Kinetik app's windows and menus. |
-| **General** | Update interval, shift left, left-click action, hide in fullscreen, show on all taskbars, tray icon (spinning, with a choice of backgrounds), taskbar button, desktop shortcut, warning limits, notifications, profiles and backup, run at startup, restart as administrator, and restore default settings. |
-| **About** | Version number, **Install** or **Check for updates**, **Check automatically**, **Include test versions**, and copyright. |
+| **FPS that means something** | Frame rate, **1% and 0.1% lows**, a **frame-time graph**, render latency and the **base FPS** before DLSS or FSR frame generation |
+| **No hooking** | Reads Windows' own frame events, as PresentMon does. Works with DirectX, OpenGL and Vulkan |
+| **Appears by itself** | Shows in games, follows the game's monitor or window, and closes with the game |
+| **Your layout** | Strip, Grouped, List or a full **Analysis** view, six preset positions, your choice of stats, labels or icons |
+| **After you play** | A session summary, **Ctrl+Shift+F11** benchmark recording, and a report that finds stutters and throttling and compares two runs |
 
-### Screenshots
+**Before you start**
 
-<table>
-<tr><td width="50%" valign="top"><img src="screenshots/v5.0/settings-stats.png" alt="Stats page"><br><sub><b>Stats</b></sub></td><td width="50%" valign="top"><img src="screenshots/v5.0/settings-arrange.png" alt="Arrange page"><br><sub><b>Arrange</b></sub></td></tr>
-<tr><td width="50%" valign="top"><img src="screenshots/v5.0/settings-appearance.png" alt="Appearance page"><br><sub><b>Appearance</b></sub></td><td width="50%" valign="top"><img src="screenshots/v5.0/settings-colours.png" alt="Colours page"><br><sub><b>Colours</b></sub></td></tr>
-<tr><td width="50%" valign="top"><img src="screenshots/v5.0/settings-widget.png" alt="Widget page"><br><sub><b>Widget</b></sub></td><td width="50%" valign="top"><img src="screenshots/v5.0/settings-overlay.png" alt="Overlay page"><br><sub><b>Overlay</b></sub></td></tr>
-<tr><td width="50%" valign="top"><img src="screenshots/v5.0/settings-dashboard.png" alt="Dashboard page"><br><sub><b>Dashboard</b></sub></td><td width="50%" valign="top"><img src="screenshots/v5.0/settings-general.png" alt="General page"><br><sub><b>General</b></sub></td></tr>
-<tr><td width="50%" valign="top"><img src="screenshots/v5.0/settings-theme.png" alt="Theme page"><br><sub><b>Theme</b></sub></td><td width="50%" valign="top"><img src="screenshots/v5.0/settings-about.png" alt="About page"><br><sub><b>About</b></sub></td></tr>
-</table>
+- FPS needs Kinetik Stats to run as administrator, or your account to be in Windows' **Performance Log Users** group.
+- Use borderless or windowed mode. No overlay can draw over exclusive fullscreen.
+- Base FPS and render latency need a game with NVIDIA Reflex.
 
-## Tips and shortcuts
+<img src="screenshots/settings/overlay.png" alt="The Game overlay page in Settings" width="420">
 
-- **Tray icon:** click for Settings, right-click for the same menu as the bar. If it's hidden under the **^** arrow, drag it onto the taskbar.
-- **Right-click menu:** Settings…, Arrange stats…, Desktop widget, Unlock desktop widget (when it's locked), Game overlay, Unlock game overlay (when it's locked), Record benchmark, Profiles, Refresh batteries now, Restart as administrator, Exit
-- **Widget:** drag to move it, and right-click it for Widget settings, Lock position and Hide widget. If it's locked and click-through, unlock it from the bar's right-click menu.
-- **Game overlay:** **Ctrl+Shift+F10** shows or hides it, even in a game. Right-click it (while unlocked) for Overlay settings, Lock position and Hide overlay.
-- **Benchmarks:** **Ctrl+Shift+F11** starts and stops recording, even in a game
-- **Arrange page keys:** ↑ / ↓ select a row, **Alt+↑ / Alt+↓** (or Ctrl) move it, **Space** switches it on or off, **Delete** removes a divider
-- **Sliders:** click one first, then use the mouse wheel or ← / → keys for fine adjustments
-- **Text labels instead of icons:** open the icon picker and choose **Text** for a compact, icon-free look
-- **Grouping:** add dividers, then pick a divider style on the Appearance page. **Blank space** gives gaps without lines.
-- **Command line:** `KinetikStats.exe --settings Arrange` opens Settings on a specific page (Stats, Arrange, Appearance, Colours, Widget, Overlay, Dashboard, Screen time, Timeline, Crashes, Theme, General or About; put "Screen time" in quotes)
+## Install
 
-## CPU temperature
+1. Download `KinetikStats.zip` from [Releases](../../releases) and extract it anywhere. `KinetikStats-portable.zip` keeps its settings beside the exe.
+2. Run `KinetikStats.exe`, then right-click the bar on your taskbar and choose **Settings…**
 
-Windows doesn't provide CPU temperatures to normal apps, so Kinetik Stats reads them through [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)'s library, which is built into the exe. This requires:
+Needs Windows 10 or 11 (64-bit) and the [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0). The exe isn't code-signed, so SmartScreen may warn you: **More info → Run anyway**.
 
-- **Administrator rights:** right-click the bar and choose **Restart as administrator**. To have it start elevated automatically, turn on **Run at startup** while it's running as admin.
-- **The PawnIO driver:** if it's missing and Kinetik Stats is running as administrator, **Settings → General** has an **Install PawnIO** button. After you confirm, it downloads the [official installer](https://github.com/namazso/PawnIO.Setup/releases/latest), checks it is signed by PawnIO's author, runs it and offers to restart Kinetik Stats. You can also get it from [pawnio.eu](https://pawnio.eu), and it comes with the LibreHardwareMonitor app.
+**CPU temperature** also needs administrator rights and the PawnIO driver, which **Settings → General → Startup** can install.
 
-Without these, Kinetik Stats falls back to what Windows provides itself:
+**Add to PkgMngr** opens [PkgMngr](https://github.com/SailHighSea/PkgMngr), if you have it, and searches for Kinetik Stats. Nothing is installed until you choose it.
 
-- **CPU power** comes from Windows' built-in power meter, which works without admin rights or a driver on most PCs.
-- **CPU temperature** comes from the ACPI thermal zone on PCs that report a believable one, which most laptops do. It's approximate, and the bar's tooltip says so. Desktops usually report a fixed dummy value, which is ignored.
+## Also included
 
-Hover over the bar to see what's missing if the temperature shows `--°C`.
+- **Taskbar stats:** CPU, GPU, RAM, network, ping, disk and Bluetooth battery levels next to the tray
+- **Desktop widget** and a **dashboard**, as a window or a web page for your phone
+- **Screen time**, a **timeline** of changes to your PC, and crash reports in plain words
+- Themes, profiles, alerts and built-in updates
 
-The **FPS counter**, its lows, frame times and latency, game detection, the top network app, and drive and RAM temperatures also need administrator rights (the FPS counter and what is built on it also work for members of the **Performance Log Users** group). The gaming stats come from Windows' graphics event tracing, the same data PresentMon uses.
+The [guide](docs/GUIDE.md) covers each of these, every setting and the known limitations.
 
-While Base FPS or render latency is shown, games with NVIDIA Reflex measure their own latency a few times a second, as they do with NVIDIA FrameView.
+## Feedback and license
 
-## Development
-
-- Tools (all in `D:\apps`): .NET SDK 8.0.428 (`D:\apps\dotnet`), Python 3.12 (`D:\apps\Python312`, test runner only), NuGet cache `D:\apps\nuget\packages`.
-- PresentMon 2.6.1 console (`D:\apps\presentmon\PresentMon-2.6.1-x64.exe`, MIT, Intel): a reference for checking frame timings and GPU busy. Not built into or shipped with Kinetik.
-- Run `. .\scripts\env.ps1`, then `.\build-test.ps1`. It runs `tests\run-tests.py` and writes a numbered exe to the git-ignored `test\` folder.
-
-## Releases
-
-Releases are built by GitHub Actions, not by hand. **Dev builds:** every push to the `dev` branch publishes a pre-release tagged `vX.Y.Z-dev.N` (X.Y.Z is the version in `KinetikStats.cs`, so bump it first for the next version). Pre-releases are not shown as the latest release, and the app offers them only to users who opt in to test versions. **Full releases:** bump the version in `KinetikStats.cs`, commit, then create and push a tag such as `v5.0.5` (it must match that version). `.github/workflows/release.yml` runs the tests, builds the single-file exe, runs `package.ps1` and `package-portable.ps1`, and attaches `KinetikStats.zip`, `KinetikStats-portable.zip`, their `.sha256` files and `release-manifest.json` to a GitHub release, with the exe checksums in the notes. CI builds are not code signed.
-
-## Portable mode
-
-Create an empty file named `portable.txt` next to `KinetikStats.exe` (or use **Settings → General → Portable mode**) and restart. Settings, timeline, screen time, profiles and game sessions are then kept in a `KinetikStats-data` folder beside the exe, and nothing is written to the registry, your profile or Documents. Delete `portable.txt` to go back. Releases also include `KinetikStats-portable.zip`, which already contains `portable.txt`. The optional run-at-startup entry still lives in the registry, and the shared diagnostics and recovery folders stay in `%LOCALAPPDATA%\Kinetik`. Updating a portable copy replaces the exe in its own folder; `portable.txt` and `KinetikStats-data` are left alone.
-
-## Requirements
-
-- Windows 10 / 11 (64-bit)
-- The [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0)
-- An up-to-date graphics driver for GPU stats. NVIDIA cards are read through the driver's `nvml.dll`, and AMD / Intel cards through LibreHardwareMonitor. Neither needs admin rights.
-
-### Choosing a GPU
-
-On PCs with more than one GPU (for example, a desktop card plus the processor's built-in graphics), go to **Settings → Stats → Graphics card**. **Auto** picks the NVIDIA card if there is one, and otherwise the card with the most video memory.
-
-## Known limitations
-
-- Some stats aren't available on every GPU. Integrated graphics often don't report temperature, power, clock or fan speed.
-- GPU fan speed shows 0% when the card's fans have stopped at idle, which many cards do.
-- Batteries of devices on proprietary USB dongles (Razer HyperSpeed, Logitech Lightspeed, SteelSeries, etc.) are only visible to their vendor apps, so they aren't shown. The same devices connected over Bluetooth do work.
-- The widget's "On the desktop" placement keeps it behind your windows, but Windows' Show desktop (Win+D) may hide it. If it does, choose **Always on top** instead.
-- The game overlay can't appear over games in exclusive fullscreen. Use borderless or windowed mode.
-- The FPS counter measures the app in front, so it shows `--` on the desktop or in apps that aren't drawing new frames. Browsers draw in a separate process, so they show `--` too.
-- Base FPS and render latency need a game with NVIDIA Reflex. Other games show `--` for them.
-- Showing the overlay automatically, session summaries and moving to the game's monitor recognise games that fill their screen (fullscreen or borderless). Windowed games need adding under **Your games** on the Overlay page.
-- The public IP stat asks api.ipify.org for your address every 5 minutes while it's shown. It's off unless you switch it on.
-- Ping uses ICMP, which some networks and servers block. If it always shows the warning colour, try another address such as `8.8.8.8`.
-
-## Version history
-
-### v5.0.0
-
-- **Now on .NET 8:** Kinetik Stats is one exe with the sensor library built in, so the `lib` folder is gone. It needs the free [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0), which Windows offers to get if it's missing. Settings, startup entries and data carry over.
-- **New web dashboard:** a phone-first page for watching your stats while you game ([see above](#dashboard)). Every stat is a tile, in pages you build on the device itself (Game, Network and All to start): add, remove and reorder tiles, set columns per page, rename or add pages and swipe between them. The page has its own theme, graph span, text size, keep-screen-on and full-screen settings, and its layout is saved per device.
-- **Smoother Now playing:** a scrolling title moves at 60 fps, whatever the animation rate.
-
-### v4.1.0
-
-- **Rounded menus:** right-click menus match the window's rounded corners, with a little more room around each item and a soft accent-tinted highlight under the mouse.
-
-### v4.0.2
-
-- **Fixed: AMD and Intel GPUs could go missing** when running as administrator if another sensor failed to start. The graphics card is now read even then.
-
-### v4.0.1
-
-- **QR code** for the web dashboard link, next to **Copy link** in Settings → Dashboard.
-
-### v4.0.0: Kinetik Stats
-
-- **New name:** Kinetik is now the name of the suite, and this app is **Kinetik Stats**: `KinetikStats.exe`, settings in `HKCU\Software\KinetikStats`, a `KinetikStats` startup task and `C:\Program Files\KinetikStats`. Updating carries everything over by itself; the old startup task is replaced the first time it runs as administrator.
-- **Redesigned Settings:** grouped sidebar, page titles, settings that join into cards, and themed drop-downs, buttons and text boxes.
-- **Themes** for the windows of every Kinetik app ([see above](#themes)), and new **OLED black**, **Mocha** and **Match app theme** widget themes.
-- **Screen time:** daily screen time per app with processor, memory and disk use ([see above](#screen-time)).
-- **Timeline** of what changed on the PC, and **Crashes** explained in plain words ([see above](#timeline-and-crashes)).
-- **Restart as administrator** always closes the old copy, and a new **Graphite glass** app icon (the tray icon is unchanged).
-
-### v3.1.3
-
-- Fixed Settings reopening as soon as you closed it while Kinetik Stats' taskbar button was on.
-
-### v3.1.2
-
-- **Desktop widget:** dividers are now crisp and visible on every theme, a new **Divider thickness** setting (1–8 px), more options in the widget's right-click menu, and right-click menus close when you click elsewhere.
-- **Safer updates:** the updater stages and checks the new files before swapping them in, and rolls back if anything fails.
-- **Safer settings:** out-of-range values are backed up and corrected at startup, and settings that can't be read are never saved over.
-- Default widget background opacity is now 95%.
-
-### v3.1.0: dashboard and Now playing
-
-- **Dashboard** as a window and a web page, with a layout editor and four themes ([see above](#dashboard)).
-- **Now playing** on the taskbar, with cover art and playback controls ([see above](#now-playing)).
-- **Settings backup** saved next to the exe, offered for restore on a fresh Windows install. Any installed font for the widget.
-- **Companion apps** (such as a USB sensor-panel driver) can read Kinetik Stats' stats through shared memory that only your Windows account can open.
-- **Faster:** bar frames take about 40% less time and full widget repaints about 45% less. Animations pause while the screen is off, the PC is locked or the widget is covered.
-- **Fixed:** a window leak in the Profiles menu, a notification timer leak, and a crash when launching normally while an elevated copy was running.
-
-### v3.0.0: gaming update
-
-- **Game overlay:** base FPS before frame generation, 1% and 0.1% lows, a frame-time graph and render latency. It can show itself in games, move to the game's monitor and close with the game.
-- **Session summaries** when a game closes, and **benchmark recording** to CSV with Ctrl+Shift+F11.
-- **Notifications** for a hot CPU or GPU, low batteries, a full drive and high ping.
-- **Hover graphs** on the bar with the top processes, and the bar on **every monitor's taskbar**.
-- **14 new stats:** GPU hot spot and memory temperature, drive and RAM temperature, top network app, VPN status, public IP, time and date, plus the gaming stats above.
-- **Profiles**, **backup and restore**, and **updates that install themselves** after checking the download's checksum.
-
-### v2.0.4: zip download
-
-- The download is now `Kinetik.zip`, with `Kinetik.exe` and a `lib` folder. The LibreHardwareMonitor DLLs are no longer packed inside the exe, a pattern antivirus software is wary of.
-- Each DLL in `lib` is checked against the version Kinetik Stats was built with before it loads.
-
-### v2.0.3: game overlay and FPS counter
-
-- **New game overlay:** a slim, always-on-top strip of stats for gaming, with its own contents, text labels or icons, click-through lock, and a **Ctrl+Shift+F10** hotkey.
-- **New FPS counter** for DirectX, OpenGL and Vulkan games, on the overlay, the bar or the widget (needs admin).
-- **Fixed CPU power and temperature missing on some laptops:** they now fall back to Windows' own power meter and ACPI thermal zones, and Settings says when the PawnIO driver is missing.
-
-### v2.0.2
-
-- Fixed the widget's Background colour setting being cut off in Settings.
-
-### v2.0.1: security fixes and update check
-
-- Elevated startup now runs a protected copy in `C:\Program Files\Kinetik`, so other programs can't swap the exe to gain admin rights. Run Kinetik Stats once as administrator after updating to move an existing startup entry over.
-- Native DLLs and helper programs load only from System32, and startup tasks are registered through the Task Scheduler API rather than a temporary file.
-- New **Check for updates** button in Settings → About.
-
-### v2.0.0: Kinetik Stats
-
-- **New name: PC Stats Bar is now Kinetik Stats**, with a new logo. Your settings are carried over automatically the first time Kinetik Stats runs. If you had **Run at startup** on, start Kinetik Stats once as administrator (right-click → **Restart as administrator**) so it can replace the old startup entry.
-- **Animated icons** on the bar and the widget: fans spin with fan speed, arrows stream with throughput, thermometers fill up, bolts crackle, gauges swing and more, all driven by live readings. Turn them on or off separately for the bar and the widget, and pick 15, 30 or 60 fps.
-- **Tray icon:** the fan logo spins faster the busier your CPU is (can be turned off), and you can pick from 11 backgrounds. Optional taskbar button and desktop shortcut.
-- **Fullscreen hiding is now per monitor:** a fullscreen game only hides the bar or widget on its own screen.
-
-### v1.4.1: tray icon
-- **New: tray icon.** PC Stats Bar now has an icon in the system tray, next to the clock.
-  - Click it to open Settings
-  - Right-click it for the same menu as the bar, so the menu is still reachable when the bar is hidden (for example by a fullscreen app)
-  - Hover over it for a quick CPU / RAM / GPU summary
-  - Turn it off in **Settings → General → Show tray icon**
-  - Windows 11 puts new tray icons under the **^** arrow at first. Drag it onto the taskbar to keep it visible.
-
-### v1.4.0: desktop widget
-- **New: desktop widget.** A floating panel for your desktop, like LibreHardwareMonitor's gadget but more polished. Turn it on from the bar's right-click menu (**Desktop widget**) or **Settings → Widget**.
-  - Stats are grouped under headings (Processor, Graphics, Memory, Network, Storage, System, Battery) with your CPU and GPU model names
-  - Each stat has a coloured usage bar and/or a scrolling history graph, and CPU cores get a per-thread bar chart
-  - Four styles: Bars, Graphs, Bars and graphs, Minimal
-  - Dark, light or match-Windows theme, with custom background colour, opacity, size, width, corner roundness, shadow and an optional title
-  - Place it on the desktop behind your windows, as a normal window, or always on top
-  - Drag it anywhere. It snaps to screen edges and remembers its position, and can be locked or made click-through.
-  - Has its own list of stats and order (drag to rearrange, with dividers), while sharing icons, colours and warning limits with the bar
-  - Graph history of 30 seconds to 5 minutes
-- Stats are measured only when the bar or the widget shows them, so the widget costs nothing while it's off.
-
-### v1.3.1
-- **Run at startup no longer uses PowerShell.** The startup task is now created with Windows' built-in `schtasks` tool, so antivirus programs (such as Bitdefender) no longer flag it as suspicious. It works the same as before: it starts elevated at sign-in with no UAC prompt, runs on battery, and has no time limit. If you already had Run at startup on, you don't need to change anything.
-
-### v1.3.0: license change
-- PC Stats Bar is now free software under the **GNU General Public License v3.0** (or later). Versions up to and including v1.2.1 were released under the MIT License.
-- The About tab shows the new license.
-
-### v1.2.1
-- The license and the exe's company details name Akila Sella Hennedige as the copyright holder.
-
-### v1.2.0: About tab
-- New **About** tab in Settings with the app icon, version number and copyright.
-- The version shown at the bottom of the Settings sidebar includes the patch number (e.g. v1.2.0).
-
-### v1.1.0: customisation and efficiency update
-
-**Icon and colour picker**
-- Click any stat's icon on the Arrange page to open a picker with 37 preset icons
-- Choose **No icon** or a short **Text** label instead of an icon
-- Give any single stat, or any divider, its own colour from 15 swatches or a custom colour
-
-**Dividers**
-- Add as many dividers as you want with **+ Add divider**, and remove them with ✕ or the Delete key. v1.0 had three fixed dividers.
-- Four styles (line, dotted line, dot, blank space), plus an adjustable height
-- Dividers keep a little space either side even at the tightest spacing
-
-**Spacing and shape**
-- Spacing sliders: between stats, between icon and value, edge padding, icon size, and two-line line spacing
-- Corner roundness slider for the background pill
-- **Reset spacing** button
-
-**A better Arrange page**
-- Rows follow the mouse when dragged, and the other rows slide out of the way
-- Auto-scrolls when you drag near the top or bottom
-- Keyboard support: ↑/↓ to select, Alt+↑/↓ to move, Space to switch on/off, Delete to remove a divider
-- **Show switched-off stats** switch, and a **Reset order** button
-
-**11 new stats**
-- Network: total speed, and ping to an address you choose
-- Memory: committed memory %
-- GPU: clock speed, fan speed, VRAM usage %
-- Storage: disk read speed, disk write speed, free space on any drive
-- System: running processes, uptime
-- Battery: laptop battery time left
-
-**Warning limits**
-- New **General → Warnings** section for CPU / RAM / GPU usage, CPU / GPU temperature, low battery, high ping and low disk space
-
-**Lower memory use**
-- Measured side by side with the same settings: memory in use went from about 100 MB to about 15 MB, the app's own memory from 31 MB to 20 MB, and CPU time was roughly halved
-- The bar is only redrawn when something has changed, into one reusable image instead of a new one every second
-- LibreHardwareMonitor only loads when needed and unloads when idle
-- Performance counters, the battery scan and ping only run while their stats are shown
-- The network adapter list, installed-font list and fonts are cached
-- Unused memory is handed back to Windows after startup and after closing Settings
-- Settings are saved once you stop adjusting, instead of on every slider movement
-
-**Other**
-- **Arrange stats…** shortcut in the right-click menu
-- 5-second update interval option
-- Version shown in the Settings window
-- Settings from v1.0 carry over. Dividers that were switched on are kept, and the rest are removed.
-
-### v1.0.0: first release
-- Taskbar overlay with network, CPU, RAM, GPU, disk and battery stats
-- Arrange page with drag-and-drop and ▲ / ▼ buttons, and three dividers
-- One or two lines, font picker, colour picker, see-through background
-- Light/dark taskbar matching, warning colours, fullscreen hiding, Task Manager on click, run at startup
-
-## Building from source
-
-It builds with the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (`global.json` pins it); NuGet fetches LibreHardwareMonitorLib 0.9.6 and its dependencies. Run:
-
-```bat
-build.bat
-```
-
-This produces `KinetikStats.exe`: one exe with the app icon and the sensor library built in. Build files go to `%LOCALAPPDATA%\Kinetik\Build`, outside OneDrive. `build.bat package` also makes `KinetikStats.zip` (the exe and the license) for a release.
-
-## Feedback
-
-Found a bug or want a feature? [Open an issue](../../issues) and include your Windows version, CPU/GPU, and a screenshot if possible. Pull requests are welcome too.
-
-## Tests and packaging
-
-`python tests/run-tests.py` runs the regression checks (no window opens). `build.bat package` builds the exe and makes the release zip, checking every file in it against its SHA-256 hash. The shared support code (`SuiteSupport.cs`) is compiled into the exe, so there's no extra DLL.
-
-## License
+[Open an issue](../../issues) with your Windows version, CPU and GPU. Building from source is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 Copyright © 2026 Akila Sella Hennedige. Modified by SailHighSea, 2026.
 

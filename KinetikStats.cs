@@ -143,13 +143,19 @@ class Settings
     public bool TrayAnimate = true, TaskbarButton = false;
     public bool BarHover = true;      // hovering a stat on the bar shows its last minute and the top process
     public bool AllTaskbars = false;  // also show the bar on other monitors' taskbars
-    public bool UpdateAuto = true;    // look for a new version when Settings opens
+    public bool UpdateAuto = true;    // look for a new version at startup, then every UpdateHours
     public bool UpdateBeta = false;   // offer test versions in the update check
+    public int UpdateHours = KinetikSuite.UpdateSchedule.DefaultHours;
+    public string UpdateSkipped = ""; // the release tag "Skip this version" hid
     // Notifications
     public bool AlertTemps = true, AlertBattery = true, AlertDisk = true, AlertPing = false;
     public bool TrackScreenTime = true; // the Screen time page's record of which app is in front (ScreenTime)
     public bool TrackChanges = true; // the Timeline page's snapshots of installed apps, drivers and settings (PcHistory)
     public int AnimFps = 60, TrayStyle = 0, AppBackground = 0; // icon animation frame rate; tray icon background (see TrayIconArt.Styles)
+    public int IconSet = 0;           // stat icons: 0 current, 1 pixel, 2 pixel terminal green, 3 pixel amber
+    public int TrayArt = 0;           // tray picture: 0 chip and bolt, then PixelArt.TrayNames
+    // The tray picture and its background as one number, the key TrayIconArt draws and caches by.
+    public int TrayLook { get { return TrayStyle + 100 * TrayArt; } }
 
     // Every stat that can appear on the bar, in default order. Dividers ("Sep1", "Sep2", ...) are added by the user.
     // Now playing comes first: the bar grows to the left, so the song's changing length never moves the other stats.
@@ -304,6 +310,7 @@ class Settings
     public void Sanitize()
     {
         Func<int, int, int, int> cl = (v, lo, hi) => Math.Max(lo, Math.Min(hi, v));
+        UpdateHours = KinetikSuite.UpdateSchedule.Tidy(UpdateHours); UpdateSkipped = UpdateSkipped ?? "";
         Interval = cl(Interval, 250, 60000); Offset = cl(Offset, 0, 10000); AnimFps = cl(AnimFps, 10, 120);
         WidgetWidth = cl(WidgetWidth, 120, 2000); WidgetScale = cl(WidgetScale, 30, 400); WidgetOpacity = cl(WidgetOpacity, 0, 100);
         WidgetRound = cl(WidgetRound, 0, 400); WidgetGraphSecs = cl(WidgetGraphSecs, 10, 600);
@@ -316,7 +323,7 @@ class Settings
         DashMinutes = cl(DashMinutes, 1, 10); DashTheme = cl(DashTheme, 0, Dash.Themes.Length - 1); DashW = cl(DashW, 420, 4000); DashH = cl(DashH, 360, 3000); WebPort = cl(WebPort, 1024, 65535);
         NowPlayingChars = cl(NowPlayingChars, 12, 80); NowPlayingOffset = cl(NowPlayingOffset, 0, 3000);
         if (WidgetThemeName != "Auto" && WidgetThemeName != "App" && !WidgetThemes.All.Any(t => t.Name == WidgetThemeName)) WidgetThemeName = WidgetTheme == 1 ? "Light" : WidgetTheme == 2 ? "Auto" : "Midnight";
-        TrayStyle = cl(TrayStyle, 0, TrayIconArt.Styles.Length - 1); AppBackground = cl(AppBackground, 0, Theme.Backgrounds.Length - 1);
+        TrayStyle = cl(TrayStyle, 0, TrayIconArt.Styles.Length - 1); IconSet = cl(IconSet, 0, 3); TrayArt = cl(TrayArt, 0, KinetikSuite.PixelArt.TrayNames.Length); AppBackground = cl(AppBackground, 0, Theme.Backgrounds.Length - 1);
         if (float.IsNaN(FontSize) || FontSize < 0 || FontSize > 72) FontSize = 0;
         if (string.IsNullOrWhiteSpace(FontName) || FontName.Length > 100) FontName = DefaultFont();
         if (string.IsNullOrWhiteSpace(PingHost) || PingHost.Length > 253) PingHost = "1.1.1.1";
@@ -1314,7 +1321,7 @@ class Sampler
                 sensors.ReadCpu(out s.CpuTemp, out s.CpuPower);
                 sensorStatus = !double.IsNaN(s.CpuTemp) ? ""
                     : Program.PawnIOInstalled ? "no temperature sensor reported for this CPU"
-                    : "the PawnIO driver isn't installed – see Settings → General";
+                    : "the PawnIO driver isn't installed – see Settings → General → Startup";
             }
             catch (Exception e) { sensorStatus = "read failed (" + e.Message + ")"; }
         }
@@ -2404,7 +2411,15 @@ static class Icons
         }
     }
 
-    public static IconFn ForDevice(string name, int pct)
+    public static IconFn ForDevice(string name, int pct, int set)
+    {
+        var fn = ForDevice(name, pct);
+        if (set == 0) return fn;
+        var preset = Presets.FirstOrDefault(kv => kv.Value == fn).Key; // null for the battery drawn at its level
+        return preset != null ? PixelIcons.Get(preset, set) : PixelIcons.Device(pct, set);
+    }
+
+    static IconFn ForDevice(string name, int pct)
     {
         var n = name.ToLower();
         if (new[] { "head", "bud", "ear", "airpod", "arctis", "kraken", "barracuda", "blackshark", "hammerhead", "wh-", "wf-", "jabra", "bose", "sony", "audio", "hands-free", "headset", "cloud" }.Any(n.Contains))
@@ -2416,6 +2431,74 @@ static class Icons
         if (new[] { "controller", "gamepad", "xbox", "dualsense", "dualshock", "joy-con" }.Any(n.Contains))
             return Gamepad;
         return (g, r, c) => Battery(g, r, c, pct);
+    }
+}
+
+// The Pixel icon set as IconFns, so it draws anywhere the current icons do. Each (icon, tint) has one delegate, which
+// IconAnim recognises and animates by frame.
+static class PixelIcons
+{
+    public class Art { public string Name; public int Set; }
+    static readonly Dictionary<string, IconFn> cache = new Dictionary<string, IconFn>();
+    static readonly Dictionary<IconFn, Art> known = new Dictionary<IconFn, Art>();
+    static readonly Color Green = Color.FromArgb(0x2f, 0xbf, 0x4a), Amber = Color.FromArgb(0xe8, 0x9b, 0x00);
+    public static Color Warn; // a reading over its limit keeps its warning colour in the terminal tints
+
+    public static IconFn Get(string name, int set)
+    {
+        var key = set + "|" + name;
+        lock (cache)
+        {
+            IconFn fn;
+            if (!cache.TryGetValue(key, out fn))
+            {
+                var a = new Art { Name = name, Set = set };
+                cache[key] = fn = (g, r, c) => Draw(g, r, Tint(c, set), KinetikSuite.PixelArt.Frame(name, 0));
+                known[fn] = a;
+            }
+            return fn;
+        }
+    }
+
+    public static Art Of(IconFn fn)
+    {
+        Art a = null;
+        if (fn != null) lock (cache) known.TryGetValue(fn, out a);
+        return a;
+    }
+
+    public static IconFn Device(int percent, int set) { return (g, r, c) => Draw(g, r, Tint(c, set), KinetikSuite.PixelArt.Battery(percent)); }
+
+    static Color Tint(Color c, int set)
+    {
+        if (set < 2 || (c.R == Warn.R && c.G == Warn.G && c.B == Warn.B)) return c;
+        return Color.FromArgb(c.A, set == 2 ? Green : Amber);
+    }
+
+    public static void Animated(Graphics g, Art a, RectangleF r, Color c, int frame) { Draw(g, r, Tint(c, a.Set), KinetikSuite.PixelArt.Frame(a.Name, frame)); }
+
+    // Sharp squares that fill the space the current icons would. Near a whole multiple of 12 pixels every art pixel is the
+    // same size; in between they differ by one screen pixel, mirrored so symmetrical icons stay symmetrical.
+    public static void Draw(Graphics g, RectangleF r, Color c, byte[] art)
+    {
+        const int n = KinetikSuite.PixelArt.Size;
+        int side = Math.Max(n, (int)Math.Round(r.Width)), k = (int)Math.Round(side / (float)n);
+        if (Math.Abs(side - k * n) <= 2) side = k * n;
+        var edge = new int[n + 1];
+        for (int i = 0; i <= n / 2; i++) { edge[i] = (int)(i * side / (float)n + 0.5f); edge[n - i] = side - edge[i]; }
+        int x0 = (int)Math.Round(r.X + (r.Width - side) / 2), y0 = (int)Math.Round(r.Y + (r.Height - side) / 2);
+        var state = g.Save();
+        g.SmoothingMode = SmoothingMode.None; g.PixelOffsetMode = PixelOffsetMode.Half;
+        using (var b = new SolidBrush(c))
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++)
+                {
+                    int alpha = art[y * n + x];
+                    if (alpha == 0) continue;
+                    b.Color = Color.FromArgb(c.A * alpha / 255, c);
+                    g.FillRectangle(b, x0 + edge[x], y0 + edge[y], edge[x + 1] - edge[x], edge[y + 1] - edge[y]);
+                }
+        g.Restore(state);
     }
 }
 
@@ -2486,10 +2569,13 @@ static class Stats
     {
         string[] d;
         if (!defs.TryGetValue(id, out d)) d = dividerDef;
-        var info = new Info { Title = d[0], Short = d[3], Default = Icons.Find(d[1]) };
+        PixelIcons.Warn = c.WarnColor;
+        bool pixel = c.IconSet > 0;
+        var info = new Info { Title = d[0], Short = d[3], Default = pixel && KinetikSuite.PixelArt.Has(d[1]) ? PixelIcons.Get(d[1], c.IconSet) : Icons.Find(d[1]) };
         var icon = c.IconOf(id);
         info.TextLabel = icon == "text";
-        info.Icon = icon == "" ? info.Default : icon == "none" || icon == "text" ? null : (Icons.Find(icon) ?? info.Default);
+        info.Icon = icon == "" ? info.Default : icon == "none" || icon == "text" ? null
+            : pixel && KinetikSuite.PixelArt.Has(icon) ? PixelIcons.Get(icon, c.IconSet) : (Icons.Find(icon) ?? info.Default);
         var col = c.ColorOf(id);
         info.Color = col.HasValue ? col.Value : (Color)Settings.Field(d[2]).GetValue(c);
         return info;
@@ -3043,7 +3129,7 @@ class StatsBar : Form
         Theme.Migrate(Cfg.AppBackground);
         Theme.Use();
         if (File.Exists(Shortcuts.LegacyDesktopPath))
-            try { File.Delete(Shortcuts.LegacyDesktopPath); Shortcuts.CreateDesktop(Cfg.TrayStyle); } catch (Exception e) { Program.Log(e); }
+            try { File.Delete(Shortcuts.LegacyDesktopPath); Shortcuts.CreateDesktop(Cfg.TrayLook); } catch (Exception e) { Program.Log(e); }
         PcHistory.Start(() => Cfg.TrackChanges);
         ScreenTime.Start(() => Cfg.TrackScreenTime);
 
@@ -3055,7 +3141,7 @@ class StatsBar : Form
         var unlockItem = new ToolStripMenuItem("Unlock desktop widget");
         unlockItem.Click += (s, e) => { Cfg.WidgetLocked = false; Cfg.Save(); Render(true); NotifySettings("Widget"); };
         var barItem = new ToolStripMenuItem("Taskbar stats");
-        barItem.Click += (s, e) => { Cfg.ShowBar = !Cfg.ShowBar; Cfg.Save(); Render(true); NotifySettings("General"); };
+        barItem.Click += (s, e) => { Cfg.ShowBar = !Cfg.ShowBar; Cfg.Save(); Render(true); NotifySettings("Taskbar"); };
         var overlayItem = new ToolStripMenuItem("Game overlay");
         overlayItem.Click += (s, e) => ToggleOverlay();
         var benchItem = new ToolStripMenuItem("Record benchmark");
@@ -3094,7 +3180,7 @@ class StatsBar : Form
                 var n = name;
                 profilesItem.DropDownItems.Add(n, null, (s2, e2) => { if (Profiles.Load(Cfg, n)) { if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.Close(); Render(true); } });
             }
-            if (profilesItem.DropDownItems.Count == 0) profilesItem.DropDownItems.Add(new ToolStripMenuItem("Save one in Settings → General") { Enabled = false });
+            if (profilesItem.DropDownItems.Count == 0) profilesItem.DropDownItems.Add(new ToolStripMenuItem("Save one in Settings → General → Profiles") { Enabled = false });
             unlockOverlay.Visible = KinetikSuite.OverlayPolicy.Show(Cfg.OverlayShow, Cfg.OverlayAuto, Watch.AutoOverlay) && Cfg.OverlayLocked;
         };
         menu.Items.Add("Refresh batteries now", null, (s, e) => ThreadPool.QueueUserWorkItem(_ => Sampler.ReadBatteries()));
@@ -3108,9 +3194,9 @@ class StatsBar : Form
         mediaTimer.Tick += (s, e) => { mediaTimer.Stop(); if (mediaAnchor.Contains(Cursor.Position)) ShowMediaCard(mediaAnchor); };
         HandleCreated += (s, e) =>
         {
-            Sampler.Start(); TrimSoon(15000); ListenForShow();
+            Sampler.Start(); TrimSoon(15000); ListenForShow(); ScheduleUpdateChecks();
             try { RegisterPowerSettingNotification(Handle, ref DisplayState, 0); } catch { } // answered straight away with the current state
-            if (File.Exists(Shortcuts.DesktopPath)) ThreadPool.QueueUserWorkItem(_ => Shortcuts.CreateDesktop(Cfg.TrayStyle)); // keeps its icon current
+            if (File.Exists(Shortcuts.DesktopPath)) ThreadPool.QueueUserWorkItem(_ => Shortcuts.CreateDesktop(Cfg.TrayLook)); // keeps its icon current
         };
         SystemEvents.SessionSwitch += OnSessionSwitch;
         // A scrolling title is redrawn 60 times a second even at a lower animation rate, so it glides instead of stepping.
@@ -3149,6 +3235,41 @@ class StatsBar : Form
         bool off = Marshal.ReadByte(p, 20) == 0; // 0 off, 1 on, 2 dimmed
         if (displayOff && !off) BeginInvoke((Action)(() => Render(true)));
         displayOff = off;
+    }
+
+    // Looks for a new version shortly after start, then every Cfg.UpdateHours, and says so once per version.
+    readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+    string updateNotified;
+
+    void ScheduleUpdateChecks()
+    {
+        updateTimer.Tick += (s, e) =>
+        {
+            updateTimer.Interval = 60000; // only asks GitHub when a check is due
+            if (Cfg.UpdateAuto) Updates.CheckIfDue(Cfg.UpdateBeta, Cfg.UpdateHours, UpdateChecked, this);
+        };
+        updateTimer.Start();
+    }
+
+    void UpdateChecked()
+    {
+        NotifySettings("About");
+        var newer = Updates.Available(Cfg.UpdateBeta, Cfg.UpdateSkipped);
+        if (newer == null || !Cfg.UpdateAuto || newer.Tag == updateNotified) return;
+        updateNotified = newer.Tag;
+        if (settingsForm != null && !settingsForm.IsDisposed && settingsForm.Visible) return; // Settings already shows it
+        Notify("Kinetik Stats " + newer.Name + " is available", "Click to see what's new and install it.", () => OpenSettings("General/About"));
+    }
+
+    // Lives here, not in Settings: closing the window must not stop the restart.
+    public void InstallUpdate(Updates.Release r)
+    {
+        Updates.Install(r, err =>
+        {
+            NotifySettings("About");
+            if (settingsForm == null || settingsForm.IsDisposed) Notify("The update wasn't installed", err, () => OpenSettings("General/About"));
+        }, this);
+        NotifySettings("About");
     }
 
     // Launching Kinetik again (e.g. from the desktop shortcut) signals one of these events, and the running copy opens
@@ -3239,11 +3360,11 @@ class StatsBar : Form
     {
         if (Cfg.TaskbarButton && taskButton == null)
         {
-            taskButton = new TaskbarButtonForm(this) { Icon = TrayIconArt.Frame(Cfg.TrayStyle, SystemInformation.IconSize.Width, 0) };
+            taskButton = new TaskbarButtonForm(this) { Icon = TrayIconArt.Frame(Cfg.TrayLook, SystemInformation.IconSize.Width, 0) };
             taskButton.Show();
         }
         else if (!Cfg.TaskbarButton && taskButton != null) { taskButton.Dispose(); taskButton = null; }
-        else if (taskButton != null && trayStyle != Cfg.TrayStyle) taskButton.Icon = TrayIconArt.Frame(Cfg.TrayStyle, SystemInformation.IconSize.Width, 0);
+        else if (taskButton != null && trayStyle != Cfg.TrayLook) taskButton.Icon = TrayIconArt.Frame(Cfg.TrayLook, SystemInformation.IconSize.Width, 0);
     }
 
     void SpinTray()
@@ -3262,14 +3383,14 @@ class StatsBar : Form
 
     void SyncTray()
     {
-        if (tray != null && trayStyle != Cfg.TrayStyle)
+        if (tray != null && trayStyle != Cfg.TrayLook)
         {
-            trayStyle = Cfg.TrayStyle; trayFrame = 0;
+            trayStyle = Cfg.TrayLook; trayFrame = 0;
             tray.Icon = TrayIconArt.Frame(trayStyle, SystemInformation.SmallIconSize.Width, 0);
         }
         if (Cfg.TrayIcon && tray == null)
         {
-            trayStyle = Cfg.TrayStyle;
+            trayStyle = Cfg.TrayLook;
             tray = new NotifyIcon { Icon = TrayIconArt.Frame(trayStyle, SystemInformation.SmallIconSize.Width, 0), Text = "Kinetik Stats", ContextMenuStrip = menu };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) OpenSettings(null); };
             tray.BalloonTipClicked += (s, e) => { if (noteClick != null) noteClick(); };
@@ -3300,7 +3421,7 @@ class StatsBar : Form
         if (disposing && widget != null) widget.Dispose();
         if (disposing && overlay != null) overlay.Dispose();
         if (disposing) { foreach (var m in mirrors) m.Dispose(); if (hover != null) hover.Dispose(); hoverTimer.Dispose(); }
-        if (disposing) { Watch.Shutdown(); if (noteIcon != null) { noteIcon.Visible = false; noteIcon.Dispose(); } noteTimer.Dispose(); }
+        if (disposing) { Watch.Shutdown(); if (noteIcon != null) { noteIcon.Visible = false; noteIcon.Dispose(); } noteTimer.Dispose(); updateTimer.Dispose(); }
         if (disposing) { DisposeFonts(); if (measureG != null) { measureG.Dispose(); measureBmp.Dispose(); } brush.Dispose(); anim.Dispose(); }
         base.Dispose(disposing);
     }
@@ -3737,7 +3858,7 @@ class StatsBar : Form
                     {
                         int p = d.Value;
                         var sg = seg();
-                        if (!customIcon) sg.Icon = Icons.ForDevice(d.Key, p);
+                        if (!customIcon) sg.Icon = Icons.ForDevice(d.Key, p, c.IconSet);
                         if (p <= c.WarnBattery) sg.IconColor = c.WarnColor;
                         if (c.DeviceNames) sg.Parts.Add(new Part { Text = d.Key.Length > 14 ? d.Key.Substring(0, 13).TrimEnd() + "…" : d.Key, Template = "", Color = dim });
                         sg.Parts.Add(new Part { Text = p + "%", Template = "100%", Color = p <= c.WarnBattery ? c.WarnColor : val, Bold = true });
@@ -4365,7 +4486,7 @@ class StatsBar : Form
         {
             if (noteIcon == null)
             {
-                noteIcon = new NotifyIcon { Icon = TrayIconArt.Frame(Cfg.TrayStyle, SystemInformation.SmallIconSize.Width, 0), Text = "Kinetik Stats" };
+                noteIcon = new NotifyIcon { Icon = TrayIconArt.Frame(Cfg.TrayLook, SystemInformation.SmallIconSize.Width, 0), Text = "Kinetik Stats" };
                 noteIcon.BalloonTipClicked += (s, e) => { if (noteClick != null) noteClick(); };
             }
             if (!noteTimerHooked)
@@ -7542,13 +7663,13 @@ static class Updates
         return Encoding.UTF8.GetString(Fetch(url, limit, accept, 15, "Response too large"));
     }
 
-    static byte[] GetBytes(string url, int limit)
+    static byte[] GetBytes(string url, int limit, Action<long, long> progress = null)
     {
-        return Fetch(url, limit, null, 30, "Download too large");
+        return Fetch(url, limit, null, 30, "Download too large", progress);
     }
 
     // Reads at most `limit` bytes, and only over https, redirects included.
-    static byte[] Fetch(string url, int limit, string accept, int seconds, string tooLarge)
+    static byte[] Fetch(string url, int limit, string accept, int seconds, string tooLarge, Action<long, long> progress = null)
     {
         using (var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(seconds) })
         using (var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, url))
@@ -7563,7 +7684,13 @@ static class Updates
                 using (var ms = new MemoryStream())
                 {
                     var buf = new byte[65536]; int n;
-                    while ((n = st.Read(buf, 0, buf.Length)) > 0) { ms.Write(buf, 0, n); if (ms.Length > limit) throw new IOException(tooLarge); }
+                    long total = resp.Content.Headers.ContentLength ?? 0;
+                    while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        ms.Write(buf, 0, n);
+                        if (ms.Length > limit) throw new IOException(tooLarge);
+                        if (progress != null) progress(ms.Length, total);
+                    }
                     return ms.ToArray();
                 }
             }
@@ -7582,23 +7709,35 @@ static class Updates
     }
 
     static Release found;
-    static DateTime nextCheckUtc;
-    static bool foundWithBeta, checking;
+    static DateTime lastCheckUtc;
+    static bool lastFailed, foundWithBeta, checking;
 
-    // The newer version the last check found, or null. A test version isn't offered once test versions are off.
-    public static Release Available(bool beta) { return found != null && IsNewer(found) && (beta || found.Suffix == "") ? found : null; }
+    // What the last finished check and install left to show.
+    public static DateTime? CheckedAt;
+    public static string CheckError, InstallError;
+    // An install in progress: the UI polls these while the download runs on a worker thread.
+    public static bool Installing;
+    public static long Downloaded, DownloadSize;
+    public static volatile string Stage = "";
 
-    // Checks unless a recent check already answered: every 6 hours, or 10 minutes after a failed one. UI thread only.
-    public static void CheckIfDue(bool beta, Action done, Control owner)
+    // The newer version the last check found, or null. A test version isn't offered once test versions are off,
+    // and a skipped one stays hidden until the user looks again.
+    public static Release Available(bool beta, string skipped)
     {
-        if (checking || (DateTime.UtcNow < nextCheckUtc && beta == foundWithBeta)) return;
-        checking = true;
-        Check(beta, (latest, error) => { checking = false; done(); }, owner);
+        return found != null && IsNewer(found) && (beta || found.Suffix == "") && !KinetikSuite.UpdateSchedule.IsSkipped(found.Tag, skipped) ? found : null;
+    }
+
+    // Checks unless a recent check already answered (see UpdateSchedule.Due). UI thread only.
+    public static void CheckIfDue(bool beta, int hours, Action done, Control owner)
+    {
+        if (checking || Installing || !KinetikSuite.UpdateSchedule.Due(DateTime.UtcNow, lastCheckUtc, lastFailed, hours, beta != foundWithBeta)) return;
+        Check(beta, (latest, error) => done(), owner);
     }
 
     // done(newest release, error) runs on the UI thread of `owner`. Test versions only when beta is set.
     public static void Check(bool beta, Action<Release, string> done, Control owner)
     {
+        checking = true;
         ThreadPool.QueueUserWorkItem(_ =>
         {
             Release best = null; string err = null;
@@ -7632,9 +7771,11 @@ static class Updates
             {
                 owner.BeginInvoke((Action)(() =>
                 {
-                    nextCheckUtc = DateTime.UtcNow + (err == null ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(10));
+                    checking = false;
+                    lastCheckUtc = DateTime.UtcNow; lastFailed = err != null;
                     foundWithBeta = beta;
-                    if (err == null) found = best;
+                    CheckError = err;
+                    if (err == null) { found = best; CheckedAt = DateTime.Now; }
                     done(best, err);
                 }));
             }
@@ -7647,6 +7788,7 @@ static class Updates
     // Previous files are retained in Old Versions, and incomplete installations roll back. done(error) runs on the UI thread; on success Kinetik restarts.
     public static void Install(Release r, Action<string> done, Control owner)
     {
+        Installing = true; InstallError = null; Downloaded = DownloadSize = 0; Stage = "downloading";
         ThreadPool.QueueUserWorkItem(_ =>
         {
             string err = null;
@@ -7654,7 +7796,10 @@ static class Updates
             {
                 if (r.ZipUrl == null) throw new IOException("This release has no KinetikStats.zip to install from.");
                 if (r.ExeSha == null) throw new IOException("This release doesn't list a checksum for KinetikStats.exe, so it can't be checked.");
-                var files = KinetikSuite.UpdatePackage.Read(GetBytes(r.ZipUrl, 64 << 20), r.ExeSha, Path.GetFileName(Application.ExecutablePath));
+                var zip = GetBytes(r.ZipUrl, 64 << 20, (got, size) => { Interlocked.Exchange(ref Downloaded, got); Interlocked.Exchange(ref DownloadSize, size); });
+                Stage = "verifying";
+                var files = KinetikSuite.UpdatePackage.Read(zip, r.ExeSha, Path.GetFileName(Application.ExecutablePath));
+                Stage = "starting";
 
                 string dir = Path.GetDirectoryName(Application.ExecutablePath);
                 var backup = Path.Combine(dir, "Old Versions", "update-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
@@ -7666,13 +7811,16 @@ static class Updates
             {
                 owner.BeginInvoke((Action)(() =>
                 {
-                    if (err != null) { done(err); return; }
-                    try { Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--restart") { UseShellExecute = false }); }
-                    catch (Exception ex) { done("The update was installed, but restart failed: " + ex.Message); return; }
+                    if (err == null)
+                    {
+                        try { Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--restart") { UseShellExecute = false }); }
+                        catch (Exception ex) { err = "The update was installed, but restart failed: " + ex.Message; }
+                    }
+                    if (err != null) { Installing = false; InstallError = err; done(err); return; }
                     Program.Quit();
                 }));
             }
-            catch { }
+            catch { Installing = false; }
         });
     }
 
@@ -7723,7 +7871,7 @@ static class Updates
 
     public static void OpenUrl(string url)
     {
-        if (!url.StartsWith(KinetikSuite.AppRepo.Web + "/")) url = Page;
+        if (!url.StartsWith(KinetikSuite.AppRepo.Web + "/") && url != KinetikSuite.AppRepo.PkgMngr) url = Page;
         try { Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + url + "\"")); }
         catch { }
     }
@@ -7836,7 +7984,6 @@ static class TrayIconArt
     // Cached, so a spinning icon never allocates new icon handles.
     public static Icon Frame(int style, int size, int frame)
     {
-        style = Math.Max(0, Math.Min(Styles.Length - 1, style));
         var key = style + "|" + size + "|" + frame;
         Icon ic;
         if (!cache.TryGetValue(key, out ic))
@@ -7848,12 +7995,31 @@ static class TrayIconArt
     // One animation loop is Period "degrees" (the callers' phase); the bolt grows and settles once per loop.
     public const float Period = 120f;
 
-    // Only the bolt moves. Orange chip on the default tile and with no tile; white (dark on the light tile) on colour tiles.
-    public static Bitmap Draw(int style, int size, float angle)
+    static Bitmap Pixel(Color[] tile, int size, Color ink, int design, int frame)
     {
+        var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (tile[0].A != 0)
+                using (var path = Icons.Round(new RectangleF(0, 0, size, size), size * 0.2f))
+                using (var b = new LinearGradientBrush(new Rectangle(0, 0, size, size), tile[0], tile[1], 45f))
+                    g.FillPath(b, path);
+            // Whole pixels only: 12 art pixels at the largest whole scale that fits.
+            int k = Math.Max(1, size / KinetikSuite.PixelArt.Size), side = k * KinetikSuite.PixelArt.Size;
+            PixelIcons.Draw(g, new RectangleF((size - side) / 2, (size - side) / 2, side, side), ink, KinetikSuite.PixelArt.Tray(design, frame));
+        }
+        return bmp;
+    }
+
+    // Only the bolt moves. Orange chip on the default tile and with no tile; white (dark on the light tile) on colour tiles.
+    public static Bitmap Draw(int look, int size, float angle)
+    {
+        int style = Math.Max(0, Math.Min(Styles.Length - 1, look % 100)), art = look / 100;
         var st = Styles[style].Value;
         bool none = st[0].A == 0, orange = none || style == 0, light = !none && st[0].GetBrightness() > 0.8f;
         var ink = light ? Color.FromArgb(40, 40, 50) : Color.White;
+        if (art > 0) return Pixel(st, Math.Max(16, size), orange ? KinetikSuite.ChipIcon.Orange : ink, art - 1, (int)(angle / Period * Frames));
         float pulse = 1f + 0.22f * (float)Math.Sin(Math.PI * (angle % Period) / Period);
         return KinetikSuite.ChipIcon.Draw(Math.Max(16, size), st[0], st[1], orange ? KinetikSuite.ChipIcon.Orange : ink, none ? KinetikSuite.ChipIcon.Orange : ink, pulse);
     }
@@ -8157,7 +8323,8 @@ class IconAnim : IDisposable
     public void Draw(Graphics g, string id, IconFn icon, RectangleF r, Color col, double act, bool warn)
     {
         string key = (id ?? "") + "|" + r.X.ToString("0") + "," + r.Y.ToString("0");
-        string kind = Kind(id, icon);
+        var pixel = PixelIcons.Of(icon);
+        string kind = Kind(id, pixel == null ? icon : Icons.Find(pixel.Name)); // a pixel icon moves at its current twin's pace
         kinds[key] = kind;
         double a;
         if (!shown.TryGetValue(key, out a)) a = act;
@@ -8165,6 +8332,11 @@ class IconAnim : IDisposable
         shown[key] = a;
         double p;
         if (!phase.TryGetValue(key, out p)) phase[key] = p = 0;
+        if (pixel != null)
+        {
+            PixelIcons.Animated(g, pixel, r, col, (int)((p - Math.Floor(p)) * KinetikSuite.PixelArt.Frames));
+            return;
+        }
 
         float s = r.Width, cx = r.X + s / 2, cy = r.Y + s / 2;
         double frac = p - Math.Floor(p), wave = Math.Sin(p * 2 * Math.PI);
@@ -9278,7 +9450,7 @@ class WidgetForm : Form
                     int p = d.Value;
                     r = row(d.Key, p + "%");
                     r.Frac = p / 100.0; r.Warn = p <= c.WarnBattery;
-                    if (!customIcon) r.Icon = Icons.ForDevice(d.Key, p);
+                    if (!customIcon) r.Icon = Icons.ForDevice(d.Key, p, c.IconSet);
                 }
                 break;
         }
@@ -10365,7 +10537,7 @@ class DashboardForm : Form
         this.bar = bar;
         var c = bar.Cfg;
         Text = "Kinetik Stats dashboard";
-        Icon = TrayIconArt.Frame(c.TrayStyle, SystemInformation.IconSize.Width, 0);
+        Icon = TrayIconArt.Frame(c.TrayLook, SystemInformation.IconSize.Width, 0);
         using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"))
             if (st != null) Icon = new Icon(st);
         BackColor = LookFor(c.DashTheme).Bg; ForeColor = Theme.Text;
@@ -10496,7 +10668,7 @@ class DashboardForm : Form
             int col = i % cols, row = i / cols;
             DrawCard(g, L, new RectangleF(pad + col * (cw + gap), top + row * (ch + gap), cw, ch), views[i], s, c, n, u);
         }
-        if (views.Count == 0) Str(g, Case(L, "No cards are switched on. Choose them in Settings → Dashboard."), fBtn, L.Sub, pad, top);
+        if (views.Count == 0) Str(g, Case(L, "No cards are switched on. Choose them in Settings → Dashboard → Cards."), fBtn, L.Sub, pad, top);
 
         if (L.Term) // scanlines over the whole window
         {
@@ -12110,6 +12282,8 @@ class Row : Panel
     static readonly StringFormat Clip = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
     public bool First { get { return first; } set { first = value; Invalidate(); } }
     public bool Last { get { return last; } set { last = value; Margin = new Padding(0, 0, 0, value ? Theme.S(6) : 0); Invalidate(); } }
+    public string Title { get { return title; } }
+    public string Description { get { return desc ?? ""; } }
     public Row(IconFn icon, Color iconColor, string title, string desc, Control right, int width)
     {
         this.icon = icon; this.iconColor = iconColor; this.title = title; this.desc = desc; this.right = right;
@@ -13113,7 +13287,7 @@ class IconPicker : Control
             int n = 0;
             foreach (var kv in Icons.Presets)
             {
-                string name = kv.Key; IconFn fn = kv.Value;
+                string name = kv.Key; IconFn fn = c.IconSet > 0 && KinetikSuite.PixelArt.Has(name) ? PixelIcons.Get(name, c.IconSet) : kv.Value;
                 Add(new Rectangle(Pad + n % Cols * CellS, y + n / Cols * CellS, CellS, CellS), name, cur == name,
                     (g, r) => fn(g, new RectangleF(r.X + S(8), r.Y + S(8), r.Width - S(16), r.Height - S(16)), col), () => SetIcon(name));
                 n++;
@@ -13200,6 +13374,184 @@ class IconPicker : Control
     }
 }
 
+// The back arrow on every page but Home.
+class BackButton : Control
+{
+    bool hot;
+    public BackButton()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable | ControlStyles.StandardClick, true);
+        Size = new Size(Theme.S(44), Theme.S(44)); Cursor = Cursors.Hand; TabStop = true; AccessibleName = "Back to Home"; AccessibleRole = AccessibleRole.PushButton;
+    }
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) OnClick(EventArgs.Empty); base.OnKeyDown(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(Theme.Bg);
+        if (hot || Focused) Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), 8, Theme.CardHover);
+        float cx = Width / 2f, cy = Height / 2f, k = Theme.K;
+        using (var p = new Pen(Theme.Text, 2 * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            g.DrawLines(p, new[] { new PointF(cx + 3 * k, cy - 7 * k), new PointF(cx - 4 * k, cy), new PointF(cx + 3 * k, cy + 7 * k) });
+    }
+}
+
+// The tabs under a section's title. Left and right arrows move along them once focused.
+class TabStrip : Control
+{
+    string[] tabs = new string[0];
+    int selected, hot = -1;
+    public event Action<string> Picked;
+    public TabStrip()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop = true; Cursor = Cursors.Hand; AccessibleRole = AccessibleRole.PageTabList;
+    }
+    public void SetTabs(string[] names, string current)
+    {
+        tabs = names; selected = Math.Max(0, Array.IndexOf(names, current)); hot = -1; AccessibleName = current; Invalidate();
+    }
+    // Each tab is as wide as its name, never narrower than a finger.
+    Rectangle TabRect(int n)
+    {
+        int x = 0;
+        for (int i = 0; i <= n; i++)
+        {
+            int w = Math.Max(Theme.S(56), TextRenderer.MeasureText(tabs[i], Theme.UI(10f)).Width + Theme.S(20));
+            if (i == n) return new Rectangle(x, 0, w, Height);
+            x += w + Theme.S(4);
+        }
+        return Rectangle.Empty;
+    }
+    int At(Point p) { for (int i = 0; i < tabs.Length; i++) if (TabRect(i).Contains(p)) return i; return -1; }
+    void Pick(int i) { if (i >= 0 && i < tabs.Length && i != selected && Picked != null) Picked(tabs[i]); }
+    protected override void OnMouseMove(MouseEventArgs e) { int i = At(e.Location); if (i != hot) { hot = i; Invalidate(); } base.OnMouseMove(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = -1; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { Focus(); if (e.Button == MouseButtons.Left) Pick(At(e.Location)); base.OnMouseDown(e); }
+    protected override bool IsInputKey(Keys k) { return k == Keys.Left || k == Keys.Right || base.IsInputKey(k); }
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Left) Pick(selected - 1);
+        else if (e.KeyCode == Keys.Right) Pick(selected + 1);
+        base.OnKeyDown(e);
+    }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(Theme.Bg);
+        using (var p = new Pen(Theme.Border, 1)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
+        for (int i = 0; i < tabs.Length; i++)
+        {
+            var r = TabRect(i);
+            if (i == selected) Theme.FillRound(g, new RectangleF(r.X + Theme.S(6), Height - Theme.S(3), r.Width - Theme.S(12), Theme.S(3)), 1.5f, Theme.Accent);
+            if (i == selected && Focused) Theme.StrokeRound(g, new RectangleF(r.X, Theme.S(5), r.Width - 1, r.Height - Theme.S(12)), 6, Theme.Accent, 1);
+            TextRenderer.DrawText(g, tabs[i], Theme.UI(10f), r, i == selected || i == hot ? Theme.Text : Theme.Sub,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+}
+
+// Something on Home that opens a page: click it, or focus it and press Enter or Space.
+abstract class OpenTile : Control
+{
+    protected bool Hot;
+    public event Action Open;
+    protected OpenTile()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable | ControlStyles.StandardClick, true);
+        Cursor = Cursors.Hand; TabStop = true; AccessibleRole = AccessibleRole.PushButton;
+    }
+    protected override void OnClick(EventArgs e) { base.OnClick(e); if (Open != null) Open(); }
+    protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) OnClick(EventArgs.Empty); base.OnKeyDown(e); }
+    protected override void OnMouseEnter(EventArgs e) { Hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { Hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected const TextFormatFlags OneLine = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+}
+
+// A feature on Home: its icon and on/off switch, then its name and how it's set.
+class FeatureCard : OpenTile
+{
+    readonly IconFn icon; readonly string title, summary;
+    public readonly Toggle Switch;
+    public FeatureCard(IconFn icon, string title, string summary, bool on)
+    {
+        this.icon = icon; this.title = title; this.summary = summary;
+        AccessibleName = title + ", " + summary;
+        BackColor = Theme.Card;
+        Switch = new Toggle { On = on, AccessibleName = title };
+        Controls.Add(Switch);
+    }
+    protected override void OnResize(EventArgs e) { Switch.Location = new Point(Width - Switch.Width - Theme.S(14), Theme.S(14)); base.OnResize(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(Theme.Bg);
+        var r = new RectangleF(0.5f, 0.5f, Width - 2, Height - 2);
+        Theme.FillRound(g, r, 8 * Theme.K, Theme.Card);
+        Theme.StrokeRound(g, r, 8 * Theme.K, Focused || Hot ? Theme.Accent : Theme.Border, 1);
+        Switch.BackColor = Theme.Card;
+        icon(g, new RectangleF(Theme.S(14), Theme.S(14), Theme.S(22), Theme.S(22)), Switch.On ? Theme.Accent : Theme.Sub);
+        TextRenderer.DrawText(g, title, Theme.UI(11f, FontStyle.Bold), new Rectangle(Theme.S(14), Theme.S(46), Width - Theme.S(28), Theme.S(24)), Theme.Text, OneLine);
+        TextRenderer.DrawText(g, summary, Theme.UI(9f), new Rectangle(Theme.S(14), Theme.S(72), Width - Theme.S(28), Theme.S(20)), Theme.Sub, OneLine);
+    }
+}
+
+// A row on Home that opens a page. Rows one after another join into one card.
+class NavRow : OpenTile
+{
+    readonly IconFn icon; readonly string title, desc;
+    public bool First = true, Last = true;
+    public NavRow(IconFn icon, string title, string desc, int width)
+    {
+        this.icon = icon; this.title = title; this.desc = desc;
+        AccessibleName = title + ", " + desc;
+        Size = new Size(width, Theme.S(56)); Margin = Padding.Empty;
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(Theme.Bg);
+        float k = Theme.K;
+        using (var path = Theme.RoundSome(new RectangleF(0, 0, Width, Height), 8 * k, First, Last))
+        using (var b = new SolidBrush(Hot || Focused ? Theme.CardHover : Theme.Card)) g.FillPath(b, path);
+        if (!First) using (var p = new Pen(Theme.Border, 1)) g.DrawLine(p, 16 * k, 0, Width - 16 * k, 0);
+        icon(g, new RectangleF(16 * k, (Height - 18 * k) / 2f, 18 * k, 18 * k), Theme.Accent);
+        int x = Theme.S(50), w = Width - x - Theme.S(40);
+        TextRenderer.DrawText(g, title, Theme.UI(10f), new Rectangle(x, Theme.S(9), w, Theme.S(20)), Theme.Text, OneLine);
+        TextRenderer.DrawText(g, desc, Theme.UI(8.5f), new Rectangle(x, Theme.S(30), w, Theme.S(18)), Theme.Sub, OneLine);
+        float cx = Width - 22 * k, cy = Height / 2f;
+        using (var p = new Pen(Theme.Sub, 1.8f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            g.DrawLines(p, new[] { new PointF(cx - 2 * k, cy - 5 * k), new PointF(cx + 3 * k, cy), new PointF(cx - 2 * k, cy + 5 * k) });
+    }
+}
+
+// The download's progress bar and what it is doing, read from Updates while it runs.
+class UpdateProgress : Control
+{
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 200 };
+    public UpdateProgress()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        Font = Theme.UI(9f); Theme.FollowParent(this);
+        timer.Tick += (s, e) => Invalidate();
+        timer.Start();
+    }
+    protected override void Dispose(bool disposing) { if (disposing) timer.Dispose(); base.Dispose(disposing); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(BackColor);
+        long got = Interlocked.Read(ref Updates.Downloaded), size = Interlocked.Read(ref Updates.DownloadSize);
+        TextRenderer.DrawText(g, KinetikSuite.UpdateSchedule.ProgressText(Updates.Stage, got, size), Font, new Rectangle(0, 0, Width, Height - Theme.S(10)), Theme.Text, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        var track = new Rectangle(0, Height - Theme.S(8), Width, Theme.S(6));
+        using (var b = new SolidBrush(Theme.Field)) g.FillRectangle(b, track);
+        track.Width = (int)(track.Width * KinetikSuite.UpdateSchedule.Fraction(Updates.Stage, got, size));
+        using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, track);
+    }
+}
+
 class SettingsForm : Form
 {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
@@ -13207,18 +13559,25 @@ class SettingsForm : Form
     readonly StatsBar bar;
     readonly Settings c;
     readonly Panel content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
-    readonly Panel nav = new Panel { Dock = DockStyle.Left, Width = 216, BackColor = Theme.Nav };
     readonly Panel header, right;
-    readonly Label brand, version;
-    readonly FlowLayoutPanel navList;
+    readonly BackButton back = new BackButton();
+    readonly TabStrip tabs = new TabStrip();
+    readonly Toggle master = new Toggle();
+    readonly TextBox searchBox = new TextBox { Font = Theme.UI(10.5f), AccessibleName = "Search all settings" };
+    readonly FieldBox search;
     readonly PictureBox preview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.CenterImage, BackColor = Color.FromArgb(32, 32, 36) };
     readonly System.Windows.Forms.Timer previewTimer = new System.Windows.Forms.Timer { Interval = 1000 };
     readonly System.Windows.Forms.Timer saveTimer = new System.Windows.Forms.Timer { Interval = 400 };
-    readonly List<Label> navItems = new List<Label>();
     readonly Panel previewPanel;
     static int RowW { get { return Theme.S(580); } }
     int gutter = 24; // left edge of the page's content; grows so the column stays centred when the window is wide
-    string page = "Stats";
+    string section = KinetikSuite.SettingsMap.Home, tab = ""; // where the window is
+    string page { get { return tab; } }
+    // Search: every row of every page, built once a search starts and shown filtered.
+    List<Tuple<string, string, Row>> index;
+    readonly List<Control> indexPages = new List<Control>();
+    bool indexing;
+    static bool overlayWasAuto; // what the overlay's main switch turns back on
     ReorderList arrangeList;
     string pendingSelect;
     int gpuCount = -1;
@@ -13229,9 +13588,10 @@ class SettingsForm : Form
         this.bar = bar; c = bar.Cfg;
         Theme.Use(); // another Kinetik app may have changed the suite's theme since
         Text = "Kinetik Stats";
-        Icon = TrayIconArt.Frame(c.TrayStyle, SystemInformation.IconSize.Width, 0);
-        ClientSize = new Size(880, 700);
-        MinimumSize = new Size(800, 520);
+        Icon = TrayIconArt.Frame(c.TrayLook, SystemInformation.IconSize.Width, 0);
+        ClientSize = new Size(660, 700);
+        MinimumSize = new Size(660, 520);
+        KeyPreview = true;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         Font = Theme.UI(9.5f);
@@ -13239,50 +13599,35 @@ class SettingsForm : Form
         using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"))
             if (st != null) Icon = new Icon(st);
 
-        // The page's title and what it's for, then (on the bar's own pages) a preview that looks like a slice of taskbar.
-        header = new Panel { Dock = DockStyle.Top, Height = 80, BackColor = Theme.Bg };
+        // Home has its name and the search box; a page has a back arrow, its title, its on/off switch and its tabs.
+        header = new Panel { Dock = DockStyle.Top, Height = 116, BackColor = Theme.Bg };
         header.Paint += (s, e) =>
         {
             var g = e.Graphics; g.Clear(Theme.Bg);
-            const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-            TextRenderer.DrawText(g, page, Theme.UI(17f, FontStyle.Bold), new Rectangle(gutter + 4, Theme.S(16), Math.Min(RowW, header.Width - 2 * (gutter + 4)), Theme.S(38)), Theme.Text, one);
-            string sub; subtitles.TryGetValue(page, out sub);
-            TextRenderer.DrawText(g, sub ?? "", Theme.UI(9.5f), new Rectangle(gutter + 5, Theme.S(54), Math.Min(RowW, header.Width - 2 * (gutter + 4)), Theme.S(22)), Theme.Sub, one);
+            const TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter;
+            bool home = section == KinetikSuite.SettingsMap.Home;
+            string title = home ? "Kinetik Stats" : KinetikSuite.SettingsMap.Section(section).Title;
+            int x = gutter + (home ? Theme.S(4) : Theme.S(56));
+            TextRenderer.DrawText(g, title, Theme.UI(17f, FontStyle.Bold), new Rectangle(x, Theme.S(12), Math.Max(10, gutter + RowW - Theme.S(70) - x), Theme.S(44)), Theme.Text, one);
+            if (home) TextRenderer.DrawText(g, "v" + VersionText, Theme.UI(9f), new Rectangle(gutter + RowW - Theme.S(200), Theme.S(12), Theme.S(196), Theme.S(44)), Theme.Sub, one | TextFormatFlags.Right);
         };
         header.Resize += (s, e) => header.Invalidate();
+        search = new FieldBox(searchBox, 580);
+        searchBox.PlaceholderText = "Search all settings  (Ctrl+F)";
+        searchBox.TextChanged += (s, e) => ShowSearch();
+        back.Click += (s, e) => ShowPage(KinetikSuite.SettingsMap.Home);
+        tabs.Picked += t => ShowPage(section + "/" + t);
+        master.Changed += (s, e) => { SetFeature(section, master.On); master.On = FeatureOn(section); RefreshPage(); };
+        header.Controls.Add(back); header.Controls.Add(master); header.Controls.Add(tabs); header.Controls.Add(search);
         previewPanel = new Panel { Dock = DockStyle.Top, Height = 74, BackColor = Theme.Bg, Padding = new Padding(28, 2, 28, 14) };
         var frame = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(32, 32, 36) };
         frame.Resize += (s, e) => { var old = frame.Region; using (var path = Icons.Round(new RectangleF(0, 0, frame.Width, frame.Height), 8)) frame.Region = new Region(path); if (old != null) old.Dispose(); };
         frame.Controls.Add(preview);
         previewPanel.Controls.Add(frame);
 
-        // Navigation, in groups, with a hairline down its right edge
-        brand = new Label { AutoSize = false, Height = 70, Dock = DockStyle.Top, BackColor = Theme.Nav };
-        var logo = LoadLogo(48);
-        brand.Paint += (s, e) =>
-        {
-            var g = e.Graphics; g.Clear(Theme.Nav);
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            if (logo != null) g.DrawImage(logo, new Rectangle(22, 24, 24, 24));
-            TextRenderer.DrawText(g, "Kinetik Stats", Theme.UI(12.5f, FontStyle.Bold), new Point(54, 25), Theme.Text, TextFormatFlags.NoPadding);
-        };
-        brand.Disposed += (s, e) => { if (logo != null) logo.Dispose(); };
-        version = new Label { Text = "v" + VersionText, Font = Theme.UI(8.5f), ForeColor = Theme.Sub, BackColor = Theme.Nav, AutoSize = false, Height = 40, Dock = DockStyle.Bottom, Padding = new Padding(22, 0, 0, 0), TextAlign = ContentAlignment.MiddleLeft };
-        navList = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(10, 0, 10, 8), BackColor = Theme.Nav };
-        foreach (var grp in NavGroups)
-        {
-            navList.Controls.Add(new Label { Text = grp.Key, Font = Theme.UI(7.75f, FontStyle.Bold), ForeColor = Theme.Sub, BackColor = Theme.Nav, AutoSize = false, Size = new Size(196, 30), TextAlign = ContentAlignment.BottomLeft, Padding = new Padding(10, 0, 0, 5), Margin = Padding.Empty });
-            foreach (var p in grp.Value) navList.Controls.Add(NavItem(p));
-        }
-        nav.Controls.Add(navList); nav.Controls.Add(brand); nav.Controls.Add(version);
-        version.Click += (s, e) => { if (Updates.Available(c.UpdateBeta) != null) ShowPage("About"); };
-        KinetikSuite.Look.Current.ScrollBars(navList);
-        nav.Paint += (s, e) => { using (var pen = new Pen(Theme.Border, 1)) e.Graphics.DrawLine(pen, nav.Width - 1, 0, nav.Width - 1, nav.Height); };
-        nav.Padding = new Padding(0, 0, 1, 0);
-
         right = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
         right.Controls.Add(content); right.Controls.Add(previewPanel); right.Controls.Add(header);
-        Controls.Add(right); Controls.Add(nav);
+        Controls.Add(right);
         right.Resize += (s, e) => Recentre();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
         Recentre();
@@ -13295,9 +13640,10 @@ class SettingsForm : Form
         {
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
             previewTimer.Dispose(); saveTimer.Dispose();
+            DropIndex();
             if (preview.Image != null) { preview.Image.Dispose(); preview.Image = null; }
         };
-        ShowPage(page);
+        ShowPage(null);
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -13312,24 +13658,86 @@ class SettingsForm : Form
         base.OnLoad(e);
         Theme.K = DeviceDpi / 96f;
         var wa = Screen.FromControl(this).WorkingArea;
-        int needW = nav.Width + Theme.S(24) + RowW + SystemInformation.VerticalScrollBarWidth + Theme.S(24);
+        int needW = Theme.S(24) + RowW + SystemInformation.VerticalScrollBarWidth + Theme.S(24);
         int needH = Theme.S(700);
         int w = Math.Max(ClientSize.Width, needW), h = Math.Max(ClientSize.Height, needH);
         w = Math.Min(w, wa.Width - Theme.S(40)); h = Math.Min(h, wa.Height - Theme.S(60));
         if (w != ClientSize.Width || h != ClientSize.Height) { ClientSize = new Size(w, h); CenterToScreen(); }
+        LayoutHeader();
         ShowUpdateNotice();
-        if (c.UpdateAuto) Updates.CheckIfDue(c.UpdateBeta, () => { if (IsDisposed) return; ShowUpdateNotice(); RefreshIfShowing("About"); }, bar);
+        if (c.UpdateAuto) Updates.CheckIfDue(c.UpdateBeta, c.UpdateHours, () => { if (IsDisposed) return; ShowUpdateNotice(); RefreshIfShowing("About"); }, bar);
     }
 
-    // A newer version shows under the navigation and as a dot on About; clicking the notice opens About.
+    // A newer version shows as a row on Home that opens About.
     void ShowUpdateNotice()
     {
-        var newer = Updates.Available(c.UpdateBeta);
-        version.Text = "v" + VersionText + (newer == null ? "" : "\nUpdate to " + newer.Name + " ›");
-        version.ForeColor = newer == null ? Theme.Sub : Theme.Accent;
-        version.Cursor = newer == null ? Cursors.Default : Cursors.Hand;
-        version.Height = Theme.S(newer == null ? 40 : 52);
-        foreach (var l in navItems) l.Invalidate();
+        if (section == KinetikSuite.SettingsMap.Home && searchBox.Text == "" && Updates.Available(c.UpdateBeta, c.UpdateSkipped) != null) RefreshPage();
+    }
+
+    // Places the header's controls in the page column, for Home or for the page showing.
+    void LayoutHeader()
+    {
+        bool home = section == KinetikSuite.SettingsMap.Home;
+        var names = home ? new string[0] : KinetikSuite.SettingsMap.Section(section).Tabs;
+        header.Height = Theme.S(home ? 112 : names.Length > 1 ? 108 : 66);
+        search.Visible = home;
+        search.SetBounds(gutter, Theme.S(60), RowW, Theme.S(44));
+        searchBox.Location = new Point(Theme.S(12), (search.Height - searchBox.Height) / 2);
+        searchBox.Width = search.Width - Theme.S(24);
+        back.Visible = !home;
+        back.SetBounds(gutter, Theme.S(12), Theme.S(44), Theme.S(44));
+        master.Visible = !home && HasSwitch(section);
+        master.Size = new Size(Theme.S(44), Theme.S(22)); // made before the window knew its scaling
+        if (master.Visible) { master.On = FeatureOn(section); master.Location = new Point(gutter + RowW - master.Width - Theme.S(16), Theme.S(23)); }
+        master.AccessibleName = home ? "" : KinetikSuite.SettingsMap.Section(section).Title;
+        tabs.Visible = names.Length > 1;
+        tabs.SetBounds(gutter, Theme.S(62), RowW, Theme.S(44));
+        header.Invalidate(true);
+    }
+
+    // ---- The four features Home switches on and off
+    static bool HasSwitch(string s)
+    {
+        return s == KinetikSuite.SettingsMap.Taskbar || s == KinetikSuite.SettingsMap.Overlay || s == KinetikSuite.SettingsMap.Widget || s == KinetikSuite.SettingsMap.Dashboard;
+    }
+
+    bool FeatureOn(string s)
+    {
+        if (s == KinetikSuite.SettingsMap.Taskbar) return c.ShowBar;
+        if (s == KinetikSuite.SettingsMap.Overlay) return c.OverlayShow || c.OverlayAuto;
+        if (s == KinetikSuite.SettingsMap.Widget) return c.WidgetShow;
+        return c.Dashboard;
+    }
+
+    void SetFeature(string s, bool on)
+    {
+        if (s == KinetikSuite.SettingsMap.Taskbar) c.ShowBar = on;
+        else if (s == KinetikSuite.SettingsMap.Widget) c.WidgetShow = on;
+        else if (s == KinetikSuite.SettingsMap.Dashboard) c.Dashboard = on;
+        else if (on) { if (overlayWasAuto) c.OverlayAuto = true; else c.OverlayShow = true; }
+        else { overlayWasAuto = c.OverlayAuto; c.OverlayShow = c.OverlayAuto = false; }
+        Apply();
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        bool home = section == KinetikSuite.SettingsMap.Home;
+        if (keyData == (Keys.Control | Keys.F))
+        {
+            if (!home) ShowPage(KinetikSuite.SettingsMap.Home);
+            searchBox.Focus(); searchBox.SelectAll();
+            return true;
+        }
+        if (keyData == (Keys.Alt | Keys.Left) && !home) { ShowPage(KinetikSuite.SettingsMap.Home); return true; }
+        if (keyData == Keys.Escape)
+        {
+            // Escape inside a box being typed in belongs to that box.
+            Control focus = ActiveControl;
+            while (focus is ContainerControl && ((ContainerControl)focus).ActiveControl != null) focus = ((ContainerControl)focus).ActiveControl;
+            if (searchBox.Text != "") { searchBox.Text = ""; return true; }
+            if (!home && !(focus is TextBoxBase) && !(focus is UpDownBase)) { ShowPage(KinetikSuite.SettingsMap.Home); return true; }
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     // Keeps the page's column (RowW wide) centred when the window is maximised or on a wide monitor,
@@ -13338,14 +13746,14 @@ class SettingsForm : Form
     {
         if (right == null || right.ClientSize.Width <= 0) return;
         int w = right.ClientSize.Width;
-        int g = Math.Max(Theme.S(24), (w - RowW - SystemInformation.VerticalScrollBarWidth) / 2);
+        int g = Math.Max(Theme.S(24), (w - RowW) / 2); // equal margins: a scroll bar sits inside the right one
         if (g != gutter)
         {
             gutter = g;
-            header.Invalidate();
+            LayoutHeader();
         }
-        previewPanel.Padding = new Padding(gutter + Theme.S(4), Theme.S(2), Math.Max(Theme.S(28), w - (gutter + Theme.S(4) + RowW)), Theme.S(14));
-        if (list != null && list.Padding.Left != gutter) list.Padding = new Padding(gutter, 0, Theme.S(16), Theme.S(24));
+        previewPanel.Padding = new Padding(gutter, Theme.S(2), Math.Max(0, w - gutter - RowW), Theme.S(14));
+        if (list != null && list.Padding.Left != gutter) list.Padding = new Padding(gutter, 0, 0, Theme.S(24));
     }
 
     // Moving to a monitor with another resolution or scaling: the window may be resized or the work area may change.
@@ -13369,63 +13777,8 @@ class SettingsForm : Form
         Recentre();
     }
 
-    static KeyValuePair<string, string[]> G(string name, params string[] pages) { return new KeyValuePair<string, string[]>(name, pages); }
-    static readonly KeyValuePair<string, string[]>[] NavGroups =
-    {
-        G("TASKBAR", "Stats", "Arrange", "Appearance", "Colours"),
-        G("ON SCREEN", "Widget", "Overlay", "Dashboard"),
-        G("THIS PC", "Screen time", "Timeline", "Crashes"),
-        G("APP", "Theme", "General", "About"),
-    };
-
-    static readonly Dictionary<string, string> subtitles = new Dictionary<string, string>
-    {
-        { "Stats", "Choose what the bar on your taskbar shows." },
-        { "Arrange", "Drag stats into order, add dividers, and pick each one's icon and colour." },
-        { "Appearance", "Font, layout and spacing, and the background behind the bar." },
-        { "Colours", "Colours for the bar's icons, values and warnings." },
-        { "Widget", "A panel of live stats and graphs on your desktop." },
-        { "Overlay", "A slim strip of stats over your games, with an FPS counter." },
-        { "Dashboard", "Every reading with graphs, in a window or a browser." },
-        { "Screen time", "How long you used each app, day by day, and what each one asked of your PC." },
-        { "Timeline", "What was installed, updated, removed or switched on, day by day." },
-        { "Crashes", "Crashes, freezes, driver resets, blue screens and sudden shutdowns, explained." },
-        { "Theme", "How Kinetik Stats and the other Kinetik apps look." },
-        { "General", "Updates, warnings, notifications, profiles and startup." },
-        { "About", "Version, updates and licence." },
-    };
-
     // The pages that change the taskbar bar show a preview of it.
-    static bool HasPreview(string page) { return page == "Stats" || page == "Arrange" || page == "Appearance" || page == "Colours"; }
-
-    static readonly Dictionary<string, IconFn> navIcons = new Dictionary<string, IconFn>
-    {
-        { "Stats", Icons.Chip }, { "Arrange", Icons.Grip }, { "Appearance", Icons.Text }, { "Colours", Icons.Palette }, { "Widget", Icons.Monitor }, { "Overlay", Icons.Gamepad }, { "Dashboard", Icons.Pulse }, { "Screen time", Icons.Hourglass }, { "Timeline", Icons.Clock }, { "Crashes", Icons.Alert }, { "Theme", Icons.Contrast }, { "General", Icons.Gear }, { "About", Icons.Info }
-    };
-
-    Label NavItem(string name)
-    {
-        var l = new Label { Text = name, Tag = name, AutoSize = false, Size = new Size(196, 34), Margin = new Padding(0, 0, 0, 2), Cursor = Cursors.Hand, Font = Theme.UI(9.75f), BackColor = Theme.Nav };
-        bool hot = false;
-        l.MouseEnter += (s, e) => { hot = true; l.Invalidate(); };
-        l.MouseLeave += (s, e) => { hot = false; l.Invalidate(); };
-        l.Paint += (s, e) =>
-        {
-            var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-            bool sel = (string)l.Tag == page;
-            g.Clear(Theme.Nav);
-            if (sel || hot) Theme.FillRound(g, new RectangleF(0, 0, l.Width - 1, l.Height - 1), 6, sel ? Theme.CardHover : Theme.Card);
-            if (sel) Theme.FillRound(g, new RectangleF(0, 9, 3, l.Height - 18), 1.5f, Theme.Accent);
-            navIcons[name](g, new RectangleF(13, 9, 16, 16), sel ? Theme.Accent : hot ? Theme.Text : Theme.Sub);
-            TextRenderer.DrawText(g, name, l.Font, new Rectangle(40, 0, l.Width - 44, l.Height), sel || hot ? Theme.Text : Theme.Sub,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            if (name == "About" && Updates.Available(c.UpdateBeta) != null)
-                Theme.FillRound(g, new RectangleF(l.Width - Theme.S(18), (l.Height - Theme.S(8)) / 2f, Theme.S(8), Theme.S(8)), Theme.S(4), Theme.Accent);
-        };
-        l.Click += (s, e) => ShowPage(name);
-        navItems.Add(l);
-        return l;
-    }
+    static bool HasPreview(string section) { return section == KinetikSuite.SettingsMap.Taskbar; }
 
     // Changes show immediately; writing to the registry waits until the user pauses (e.g. while dragging a slider).
     void Apply()
@@ -13446,7 +13799,7 @@ class SettingsForm : Form
     // The AMD / Intel GPU list arrives a moment after the Stats page asks for it.
     void CheckGpuList()
     {
-        if (page == "Stats" && gpuCount >= 0 && bar.Sampler.GpuNames.Count != gpuCount && !(ActiveControl is TextBox)) RefreshPage();
+        if (page == "Stats" && searchBox.Text == "" && gpuCount >= 0 && bar.Sampler.GpuNames.Count != gpuCount && !(ActiveControl is TextBox)) RefreshPage();
     }
 
     // ---- page building helpers ----
@@ -13528,47 +13881,231 @@ class SettingsForm : Form
         return cb;
     }
 
+    // Opens a page by name (see SettingsMap.Resolve); null or an unknown name is Home.
     public void ShowPage(string name)
     {
-        if (!navIcons.ContainsKey(name)) name = "Stats";
+        var route = KinetikSuite.SettingsMap.Resolve(name);
+        section = route.Section; tab = route.Tab;
+        if (searchBox.Text != "") searchBox.Text = "";
+        Render();
+    }
+
+    // A fresh content panel for whatever section, tab and search say is showing.
+    void Render()
+    {
         Theme.K = DeviceDpi / 96f;
-        page = name;
-        previewPanel.Visible = HasPreview(name);
-        header.Invalidate();
-        foreach (var l in navItems) l.Invalidate();
+        bool home = section == KinetikSuite.SettingsMap.Home;
+        previewPanel.Visible = HasPreview(section);
+        if (!home) tabs.SetTabs(KinetikSuite.SettingsMap.Section(section).Tabs, tab);
+        LayoutHeader();
         content.SuspendLayout();
         foreach (Control ctl in content.Controls.Cast<Control>().ToList()) ctl.Dispose();
+        DropIndex();
         arrangeList = null; gpuCount = -1;
-        list = new NoJumpFlow { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(gutter, 0, 16, 24), BackColor = Theme.Bg };
+        list = NewPage();
         content.Controls.Add(list);
         KinetikSuite.Look.Current.ScrollBars(list);
 
-        if (name == "Stats") BuildStats();
-        else if (name == "Arrange") BuildArrange();
-        else if (name == "Appearance") BuildAppearance();
-        else if (name == "Colours") BuildColours();
-        else if (name == "Widget") BuildWidget();
-        else if (name == "Overlay") BuildOverlay();
-        else if (name == "Dashboard") BuildDashboard();
-        else if (name == "Screen time") BuildScreenTime();
-        else if (name == "Timeline") BuildTimeline();
-        else if (name == "Crashes") BuildCrashes();
-        else if (name == "Theme") BuildTheme();
-        else if (name == "General") BuildGeneral();
-        else BuildAbout();
+        if (!home) BuildTab(section, tab);
+        else if (searchBox.Text.Trim() != "") FillResults();
+        else BuildHome();
 
         content.ResumeLayout();
         if (ActiveControl is Picker || ActiveControl is KButton) ActiveControl = null; // no focus ring on the first control until it's used
         UpdatePreview();
     }
 
-    public void RefreshIfShowing(string name) { if (page == name) RefreshPage(); }
+    FlowLayoutPanel NewPage()
+    {
+        return new NoJumpFlow { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(gutter, 0, 0, 24), BackColor = Theme.Bg };
+    }
 
-    // Rebuilds the current page without losing the scroll position.
+    void BuildTab(string s, string t)
+    {
+        if (s == KinetikSuite.SettingsMap.Taskbar)
+        {
+            if (indexing) Switch(Icons.Monitor, Theme.Accent, "Show stats in the taskbar", "ShowBar", "Turn off to use Kinetik only as the game overlay");
+            if (t == "Stats") BuildStats();
+            else if (t == "Arrange") BuildArrange();
+            else if (t == "Appearance") BuildAppearance();
+            else if (t == "Colours") BuildColours();
+            else BuildBehaviour();
+        }
+        else if (s == KinetikSuite.SettingsMap.Overlay) BuildOverlay(t);
+        else if (s == KinetikSuite.SettingsMap.Widget) BuildWidget(t);
+        else if (s == KinetikSuite.SettingsMap.Dashboard) BuildDashboard(t);
+        else if (s == KinetikSuite.SettingsMap.Alerts) { if (t == "Limits") BuildLimits(); else BuildNotifications(); }
+        else if (s == KinetikSuite.SettingsMap.ThisPc)
+        {
+            // Search shows these pages' switches without reading a PC's worth of history first.
+            if (indexing)
+            {
+                if (t == "Screen time") ScreenTimeTracking();
+                else if (t == "Timeline") TimelineTracking();
+            }
+            else if (t == "Screen time") BuildScreenTime();
+            else if (t == "Timeline") BuildTimeline();
+            else BuildCrashes();
+        }
+        else if (s == KinetikSuite.SettingsMap.Theme) BuildTheme();
+        else if (t == "Startup") BuildStartup();
+        else if (t == "Tray and icon") BuildTray();
+        else if (t == "Profiles") BuildProfiles();
+        else BuildAbout();
+    }
+
+    // ---- Home: the four features as cards, then everything else
+    void BuildHome()
+    {
+        if (!Program.IsAdmin)
+            Add(Icons.Thermo, c.TempColor, Program.CanTrace ? "CPU temperature needs admin rights" : "CPU temperature and FPS need admin rights", null,
+                Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
+        var newer = Updates.Available(c.UpdateBeta, c.UpdateSkipped);
+        if (newer != null)
+        {
+            var row = new NavRow(Icons.Down, "Update to " + newer.Name + " is available", "Download and install it from About", RowW) { Margin = new Padding(0, 0, 0, Theme.S(6)) };
+            row.Open += () => BeginInvoke((Action)(() => ShowPage("General/About")));
+            list.Controls.Add(row);
+        }
+
+        int gap = Theme.S(10), w = (RowW - gap) / 2, h = Theme.S(104);
+        var grid = new Panel { Size = new Size(RowW, 2 * h + gap), BackColor = Theme.Bg, Margin = new Padding(0, Theme.S(4), 0, Theme.S(10)) };
+        int stats = c.OrderList().Count(id => !Settings.IsDivider(id) && c.IsOn(id));
+        var features = new[]
+        {
+            Tuple.Create(KinetikSuite.SettingsMap.Taskbar, (IconFn)Icons.Grid, KinetikSuite.SettingsMap.TaskbarSummary(c.ShowBar, stats, c.TwoLines)),
+            Tuple.Create(KinetikSuite.SettingsMap.Overlay, (IconFn)Icons.Gamepad, KinetikSuite.SettingsMap.OverlaySummary(c.OverlayShow, c.OverlayAuto, c.OverlayAnchor)),
+            Tuple.Create(KinetikSuite.SettingsMap.Widget, (IconFn)Icons.Monitor, KinetikSuite.SettingsMap.WidgetSummary(c.WidgetShow, c.WidgetLayer)),
+            Tuple.Create(KinetikSuite.SettingsMap.Dashboard, (IconFn)Icons.Pulse, KinetikSuite.SettingsMap.DashboardSummary(c.Dashboard, c.WebDashboard)),
+        };
+        for (int i = 0; i < features.Length; i++)
+        {
+            var key = features[i].Item1;
+            var card = new FeatureCard(features[i].Item2, KinetikSuite.SettingsMap.Section(key).Title, features[i].Item3, FeatureOn(key));
+            card.SetBounds(i % 2 * (w + gap), i / 2 * (h + gap), w, h);
+            card.Open += () => BeginInvoke((Action)(() => ShowPage(key)));
+            card.Switch.Changed += (s, e) => { SetFeature(key, card.Switch.On); BeginInvoke((Action)RefreshPage); };
+            grid.Controls.Add(card);
+        }
+        list.Controls.Add(grid);
+
+        NavRows(new[]
+        {
+            Tuple.Create(KinetikSuite.SettingsMap.Alerts, (IconFn)Icons.Alert, "Warning limits and notifications"),
+            Tuple.Create(KinetikSuite.SettingsMap.ThisPc, (IconFn)Icons.Clock, "Screen time, timeline and crashes"),
+            Tuple.Create(KinetikSuite.SettingsMap.Theme, (IconFn)Icons.Contrast, KinetikSuite.Look.SavedTheme + ", " + KinetikSuite.Look.SavedAccent + " accent"),
+            Tuple.Create(KinetikSuite.SettingsMap.General, (IconFn)Icons.Gear, "Startup, tray icon, profiles, backup and updates"),
+        });
+    }
+
+    void NavRows(Tuple<string, IconFn, string>[] rows)
+    {
+        for (int i = 0; i < rows.Length; i++)
+        {
+            var key = rows[i].Item1;
+            var row = new NavRow(rows[i].Item2, KinetikSuite.SettingsMap.Section(key).Title, rows[i].Item3, RowW) { First = i == 0, Last = i == rows.Length - 1 };
+            row.Open += () => BeginInvoke((Action)(() => ShowPage(key)));
+            list.Controls.Add(row);
+        }
+    }
+
+    // ---- Search
+    // The box changed: show what matches, or Home again once it's empty.
+    void ShowSearch()
+    {
+        if (section != KinetikSuite.SettingsMap.Home || list == null) return;
+        if (searchBox.Text.Trim() == "" || index == null) { Render(); return; }
+        content.SuspendLayout();
+        FillResults();
+        content.ResumeLayout();
+    }
+
+    // Builds every page off screen and keeps its rows, so a result has the same working control as its page.
+    void BuildIndex()
+    {
+        var shown = list;
+        index = new List<Tuple<string, string, Row>>();
+        indexing = true;
+        try
+        {
+            var seen = new HashSet<string>();
+            foreach (var s in KinetikSuite.SettingsMap.Sections)
+                foreach (var t in s.Tabs)
+                {
+                    list = NewPage();
+                    indexPages.Add(list);
+                    BuildTab(s.Key, t);
+                    foreach (var row in list.Controls.OfType<Row>())
+                        if (seen.Add(s.Key + "|" + row.Title + "|" + row.Description)) index.Add(Tuple.Create(s.Key, t, row));
+                }
+        }
+        finally { indexing = false; list = shown; arrangeList = null; gpuCount = -1; }
+    }
+
+    void DropIndex()
+    {
+        if (index != null) foreach (var hit in index) hit.Item3.Dispose();
+        foreach (var p in indexPages) p.Dispose();
+        indexPages.Clear();
+        index = null;
+    }
+
+    const int MaxResults = 30;
+
+    void FillResults()
+    {
+        if (index == null) BuildIndex();
+        var query = searchBox.Text.Trim();
+        // Rows are moved out, not disposed: the next keystroke may show them again. Everything else is remade.
+        var old = list.Controls.Cast<Control>().ToList();
+        list.Controls.Clear();
+        foreach (var ctl in old) if (!(ctl is Row)) ctl.Dispose();
+        list.AutoScrollPosition = new Point(0, 0);
+
+        var found = index.Where(hit => KinetikSuite.SettingsMap.Matches(query, hit.Item3.Title, hit.Item3.Description)).ToList();
+        var pages = KinetikSuite.SettingsMap.Sections.SelectMany(s => s.Tabs.Select(t => Tuple.Create(s, t)))
+            .Where(p => KinetikSuite.SettingsMap.Matches(query, p.Item1.Title, p.Item2)).ToList();
+        if (found.Count == 0 && pages.Count == 0) { Hint("Nothing matches \"" + query + "\"."); return; }
+        Hint(found.Count == 0 ? "Open a page below." : found.Count == 1 ? "1 setting. Change it here, or open its page." : found.Count + " settings. Change them here, or open the page.", 30);
+
+        foreach (var p in pages.Take(6)) PageLink(p.Item1, p.Item2);
+        string at = null;
+        Row prev = null;
+        foreach (var hit in found.Take(MaxResults))
+        {
+            var here = hit.Item1 + "/" + hit.Item2;
+            if (here != at) { PageLink(KinetikSuite.SettingsMap.Section(hit.Item1), hit.Item2); at = here; prev = null; }
+            var row = hit.Item3;
+            row.First = prev == null; row.Last = true;
+            if (prev != null) prev.Last = false;
+            list.Controls.Add(row);
+            prev = row;
+        }
+        if (found.Count > MaxResults) Hint("Showing the first " + MaxResults + ". Type more to narrow it down.", 30);
+    }
+
+    // "Game overlay  ›  Setup", which opens that page.
+    void PageLink(KinetikSuite.SettingsSection s, string t)
+    {
+        var text = s.Tabs.Length > 1 ? s.Title + "  ›  " + t : s.Title;
+        var link = new KButton(text, false) { Margin = new Padding(0, Theme.S(8), 0, Theme.S(6)) };
+        link.Height = Theme.S(44);
+        link.Click += (o, e) => BeginInvoke((Action)(() => ShowPage(s.Key + "/" + t)));
+        list.Controls.Add(link);
+        link.BackColor = Theme.Bg;
+    }
+
+    public void RefreshIfShowing(string name)
+    {
+        // Home shows every feature's switch, so it follows changes to any of them.
+        if (section == KinetikSuite.SettingsMap.Home || section == KinetikSuite.SettingsMap.Resolve(name).Section) RefreshPage();
+    }
+
+    // Rebuilds what's showing without losing the scroll position.
     void RefreshPage()
     {
         int scroll = list == null ? 0 : -list.AutoScrollPosition.Y;
-        ShowPage(page);
+        Render();
         list.AutoScrollPosition = new Point(0, scroll);
         if (arrangeList != null && pendingSelect != null)
         {
@@ -13586,7 +14123,7 @@ class SettingsForm : Form
         Stat("Up"); Stat("Down");
         Stat("NetTotal", "Upload and download added together");
         Stat("Wifi", "Signal strength of the Wi-Fi network you're connected to");
-        Stat("NetApp", Program.IsAdmin ? "The app using the most network right now" : "Needs admin – see General → Run as administrator");
+        Stat("NetApp", Program.IsAdmin ? "The app using the most network right now" : "Needs admin – see General → Startup");
         Stat("Vpn", "On while a VPN connection is active");
         Stat("PublicIp", "Your internet address. Asks api.ipify.org every 5 minutes while it's shown.");
         Stat("Ping", "Round-trip time to the address below");
@@ -13600,8 +14137,8 @@ class SettingsForm : Form
         Stat("Cpu");
         Stat("CpuCores", "A tiny usage bar for every logical core");
         Stat("CpuClock");
-        Stat("CpuTemp", !Program.IsAdmin ? "Needs admin for an exact reading – see General → Run as administrator"
-            : Program.PawnIOInstalled ? "Via LibreHardwareMonitor sensors" : "Needs the PawnIO driver for an exact reading – see General");
+        Stat("CpuTemp", !Program.IsAdmin ? "Needs admin for an exact reading – see General → Startup"
+            : Program.PawnIOInstalled ? "Via LibreHardwareMonitor sensors" : "Needs the PawnIO driver for an exact reading – see General → Startup");
         Stat("CpuPower", "Package power in watts");
         Stat("CpuFan", Program.IsAdmin ? "Speed of the fan on the CPU header, read from the motherboard's chip. Shows only if your board reports one." : "Needs admin");
         Add(Icons.Thermo, c.TempColor, "Sensor report", "Copies every CPU, motherboard and GPU sensor the app can see, to find out why a reading is missing", Btn("Copy report", (s, e) =>
@@ -13643,8 +14180,8 @@ class SettingsForm : Form
         Stat("GpuClock", "Core clock in MHz");
         Stat("GpuFan", "Percent, or RPM when that's all the card reports");
         Stat("GpuVram"); Stat("GpuVramPct"); Stat("GpuPower");
-        Stat("Fps", Program.CanTrace ? "Frame rate of the app in front, including generated frames (DirectX, OpenGL and Vulkan)" : "Needs admin – see General → Run as administrator");
-        Stat("BaseFps", Program.CanTrace ? "Frames the game renders itself, before DLSS / FSR frame generation. Games with NVIDIA Reflex." : "Needs admin – see General → Run as administrator");
+        Stat("Fps", Program.CanTrace ? "Frame rate of the app in front, including generated frames (DirectX, OpenGL and Vulkan)" : "Needs admin – see General → Startup");
+        Stat("BaseFps", Program.CanTrace ? "Frames the game renders itself, before DLSS / FSR frame generation. Games with NVIDIA Reflex." : "Needs admin – see General → Startup");
         Stat("FpsLow", Program.CanTrace ? "The frame rate 99% of frames beat over the last 10 seconds. Shows stutter that averages hide." : "Needs admin");
         Stat("FpsLow01", Program.CanTrace ? "The same for 99.9% of frames: the worst hitches" : "Needs admin");
         Stat("FrameTime", Program.CanTrace ? "Time per frame, with a graph of the last 3 seconds. Spikes are stutters." : "Needs admin");
@@ -13793,6 +14330,7 @@ class SettingsForm : Form
         SliderRow(Icons.Spacing, Theme.Accent, "Between stats", "GapStats", 0, 300, "%");
         SliderRow(Icons.Spacing, Theme.Accent, "Between icon and value", "GapIcon", 0, 300, "%");
         SliderRow(Icons.Spacing, Theme.Accent, "Edge padding", "EdgePad", 0, 300, "%", "Space at each end of the bar");
+        IconSetRow();
         SliderRow(Icons.Chip, Theme.Accent, "Icon size", "IconScale", 50, 200, "%");
         SliderRow(Icons.Grid, Theme.Accent, "Line spacing", "RowGap", -6, 12, " px", "Two-line layout only");
         Add(Icons.Gear, Theme.Sub, "Reset spacing", null, Btn("Reset", (s, e) => { c.ResetSpacing(); Apply(); RefreshPage(); }));
@@ -13823,7 +14361,7 @@ class SettingsForm : Form
         Switch(Icons.Text, Theme.Accent, "Match taskbar theme", "AutoTheme", "White on dark taskbars, black on light. Turn off to pick your own.");
         ColourRow(Icons.Text, "Value text", "ValueColor");
         ColourRow(Icons.Text, "Secondary text and dividers", "LabelColor");
-        ColourRow(Icons.Thermo, "Warning (see General → Warnings)", "WarnColor");
+        ColourRow(Icons.Thermo, "Warning (limits are under Alerts)", "WarnColor");
         Header("Icons");
         ColourRow(Icons.Up, "Upload and ping", "UpColor");
         ColourRow(Icons.Down, "Download", "DownColor");
@@ -13930,7 +14468,7 @@ class SettingsForm : Form
         var box = new TextBox { Font = Theme.UI(9.5f) };
         box.HandleCreated += (s, e) => SendText(box.Handle, 0x1501, (IntPtr)1, cue); // EM_SETCUEBANNER, shown even while focused
         box.TextChanged += (s, e) => search(box.Text.Trim());
-        p.Controls.Add(cb); p.Controls.Add(new FieldBox(box, 210) { Location = new Point(220, 1) });
+        p.Controls.Add(cb); p.Controls.Add(new FieldBox(box, 210) { Location = new Point(cb.Width + Theme.S(10), 1) });
         if (extra != null)
         {
             p.Controls.Add(extra);
@@ -14007,6 +14545,11 @@ class SettingsForm : Form
             ? "Kinetik Stats takes its first snapshot of this PC a minute after it starts. Until then, this shows what Windows recorded itself."
             : "Kinetik Stats has been noticing changes since " + h.Since.ToString("d MMMM yyyy") + ". Earlier entries are what Windows recorded itself, and ~ means roughly when.", 44);
 
+        TimelineTracking();
+    }
+
+    void TimelineTracking()
+    {
         Header("Tracking");
         Switch(Icons.Clock, Theme.Accent, "Notice changes", "TrackChanges", "Compares apps, drivers and settings every 3 hours. Kept on this PC only.");
     }
@@ -14104,7 +14647,7 @@ class SettingsForm : Form
         var tools = new Panel { Size = new Size(RowW, Theme.S(32)), Margin = new Padding(0, Theme.S(4), 0, Theme.S(2)), BackColor = Theme.Bg };
         var when = Combo(choices.ToArray(), stRange, i => { stRange = i; BeginInvoke((Action)RefreshPage); }, 210);
         var sort = Combo(new[] { "Sort by screen time", "Sort by processor", "Sort by memory", "Sort by disk" }, stSort, i => { stSort = i; BeginInvoke((Action)RefreshPage); }, 200);
-        when.Location = new Point(0, 1); sort.Location = new Point(220, 1);
+        when.Location = new Point(0, 1); sort.Location = new Point(when.Width + Theme.S(10), 1);
         tools.Controls.Add(when); tools.Controls.Add(sort);
         list.Controls.Add(tools);
 
@@ -14165,6 +14708,11 @@ class SettingsForm : Form
         Hint(stSort == 0 ? "Time counts while the app is in front and the PC is in use: after 5 minutes without input it stops, unless a video or game fills the screen."
             : "Processor is how long the app kept the processor busy, every core added together. Memory is its average while running. These count apps in the background too.", 44);
 
+        ScreenTimeTracking();
+    }
+
+    void ScreenTimeTracking()
+    {
         Header("Tracking");
         Switch(Icons.Hourglass, Theme.Accent, "Keep screen time", "TrackScreenTime", "Notes the app in front every 5 seconds, and what each app uses every minute");
         Add(Icons.Info, Theme.Accent, "What's kept", "App names only, never window titles or what's on screen. On this PC, for 400 days.", null);
@@ -14201,16 +14749,63 @@ class SettingsForm : Form
         KinetikSuite.Look.Save(theme, accent);
         Theme.Use();
         BackColor = Theme.Bg; ForeColor = Theme.Text;
-        foreach (var ctl in new Control[] { nav, navList, brand, version }) ctl.BackColor = Theme.Nav;
         foreach (var ctl in new Control[] { right, header, previewPanel, content }) ctl.BackColor = Theme.Bg;
-        ShowUpdateNotice();
-        foreach (Control ctl in navList.Controls) { ctl.BackColor = Theme.Nav; ctl.ForeColor = Theme.Sub; ctl.Invalidate(); }
+        search.BackColor = Theme.Bg; searchBox.BackColor = Theme.Field; searchBox.ForeColor = Theme.Text;
         if (IsHandleCreated) KinetikSuite.Look.Current.Window(Handle);
-        nav.Invalidate(); brand.Invalidate(); header.Invalidate();
         RefreshPage();
     }
 
-    static bool installingUpdate;
+    // Version status, the newer release with its notes and Skip, the download's progress, and how often to look.
+    void BuildUpdates()
+    {
+        var newer = Updates.Available(c.UpdateBeta, c.UpdateSkipped);
+        bool canInstall = newer != null && newer.ZipUrl != null && newer.ExeSha != null;
+        string folder = Path.GetDirectoryName(Application.ExecutablePath);
+        string where = Program.PortableDir != null ? "the portable copy in " + folder : "Kinetik Stats in " + folder;
+        if (Updates.Installing)
+        {
+            var progress = new UpdateProgress { Size = new Size(Theme.S(190), Theme.S(36)), BackColor = Theme.Card };
+            Add(Icons.Down, Theme.Accent, "Installing the update", "Kinetik Stats restarts when it's done", progress);
+        }
+        else if (newer != null)
+        {
+            bool failed = Updates.InstallError != null;
+            Add(Icons.Down, Theme.Accent, failed ? "Update failed" : "Version " + newer.Name + " is available",
+                failed ? Updates.InstallError : "You have " + VersionText + (canInstall ? "" : ". Download it from the release page"),
+                Btn(failed && canInstall ? "Retry" : canInstall ? "Install and restart" : "Get it", (s, e) =>
+                {
+                    if (!canInstall) { Updates.OpenUrl(newer.Url); return; } // older releases: by hand
+                    if (MessageBox.Show(this, "Download Kinetik Stats " + newer.Name + " from GitHub and install it?\n\nIt replaces " + where + " and restarts. The download is checked against the checksum in the release notes, and the old files are kept in Old Versions.",
+                        "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+                    bar.InstallUpdate(newer);
+                }, true));
+            Add(Icons.Info, Theme.Accent, "What's new", "The release notes on GitHub", Btn("Open", (s, e) => Updates.OpenUrl(newer.Url)));
+            Add(Icons.Info, Theme.Accent, "Skip this version", "Stop offering " + newer.Name + ". Check for updates brings it back",
+                Btn("Skip", (s, e) => { c.UpdateSkipped = newer.Tag; Updates.InstallError = null; Apply(); RefreshPage(); }));
+        }
+        if (!Updates.Installing)
+        {
+            KButton check = null;
+            check = Btn("Check for updates", (s, e) =>
+            {
+                // Looking again means the skipped version counts no more.
+                if (c.UpdateSkipped != "") { c.UpdateSkipped = ""; Apply(); }
+                Updates.InstallError = null;
+                check.Text = "Checking…"; check.Enabled = false;
+                Updates.Check(c.UpdateBeta, (latest, error) => { if (!IsDisposed) RefreshIfShowing("About"); }, bar);
+            });
+            string status = Updates.CheckError != null ? "Couldn't check: " + Updates.CheckError
+                : c.UpdateSkipped != "" ? c.UpdateSkipped + " is skipped"
+                : Updates.CheckedAt == null ? "Not checked yet"
+                : (newer == null ? "You're up to date" : "Last checked") + " · " + Updates.CheckedAt.Value.ToString("t");
+            Add(Icons.Down, Theme.Accent, "Updates", status, check);
+        }
+        Switch(Icons.Down, Theme.Accent, "Check automatically", "UpdateAuto", "When Kinetik starts, then every so often. Installs nothing by itself.");
+        var hours = KinetikSuite.UpdateSchedule.Hours;
+        Add(Icons.Gauge, Theme.Accent, "Check interval", "How often to look for a newer release",
+            Combo(hours.Select(h => h == 1 ? "Every hour" : "Every " + h + " hours").ToArray(), Array.IndexOf(hours, c.UpdateHours), i => { c.UpdateHours = hours[i]; Apply(); }, 150));
+        Switch(Icons.Star, Theme.Accent, "Include test versions", "UpdateBeta", "Offer early builds marked as test versions on GitHub");
+    }
 
     void BuildAbout()
     {
@@ -14221,65 +14816,34 @@ class SettingsForm : Form
         list.Controls.Add(new Label { Text = "Kinetik Stats", Font = Theme.UI(16f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = false, Size = new Size(RowW, Theme.S(36)), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, 0, 0, 0) });
         Hint("A lightweight stats overlay for the Windows taskbar.", 28);
         Add(Icons.Info, Theme.Accent, "Version", null, new Label { Text = VersionText, AutoSize = false, Size = new Size(Theme.S(120), Theme.S(24)), TextAlign = ContentAlignment.MiddleRight, ForeColor = Theme.Text, BackColor = Theme.Card, Font = Theme.UI(10f) });
-        var newer = Updates.Available(c.UpdateBeta);
-        bool canInstall = newer != null && newer.ZipUrl != null && newer.ExeSha != null;
-        string folder = Path.GetDirectoryName(Application.ExecutablePath);
-        string where = Program.PortableDir != null ? "the portable copy in " + folder : "Kinetik Stats in " + folder;
-        KButton upd = null;
-        upd = Btn(installingUpdate ? "Installing…" : newer == null ? "Check for updates" : canInstall ? "Install " + newer.Name : "Get version " + newer.Name, (s, e) =>
-        {
-            if (newer != null)
-            {
-                if (!canInstall) { Updates.OpenUrl(newer.Url); return; } // older releases: by hand
-                if (MessageBox.Show(this, "Download Kinetik Stats " + newer.Name + " from GitHub and install it?\n\nIt replaces " + where + " and restarts. The download is checked against the checksum in the release notes, and the old files are kept in Old Versions.",
-                    "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-                installingUpdate = true; upd.Text = "Installing…"; upd.Enabled = false;
-                // The bar, not this window, waits for it: closing Settings must not stop the restart.
-                Updates.Install(newer, err =>
-                {
-                    installingUpdate = false;
-                    if (!IsDisposed) RefreshIfShowing("About");
-                    MessageBox.Show("The update wasn't installed.\n\n" + err, "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }, bar);
-                return;
-            }
-            upd.Text = "Checking…"; upd.Enabled = false;
-            Updates.Check(c.UpdateBeta, (latest, error) =>
-            {
-                if (IsDisposed) return;
-                ShowUpdateNotice();
-                if (upd.IsDisposed) return;
-                upd.Enabled = true;
-                if (error != null) upd.Text = "Couldn't check. Try again";
-                else if (Updates.IsNewer(latest)) RefreshIfShowing("About");
-                else upd.Text = "Up to date ✓";
-            }, bar);
-        }, newer != null);
-        upd.Enabled = !installingUpdate;
-        Add(Icons.Down, Theme.Accent, newer == null ? "Updates" : "Version " + newer.Name + " is available",
-            newer == null ? "Looks for a newer version on GitHub, and can install it for you"
-                : canInstall ? "Downloads it, replaces " + (Program.PortableDir != null ? "this portable copy" : "this copy") + " and restarts"
-                : "Download it from the release page", upd);
-        Switch(Icons.Down, Theme.Accent, "Check automatically", "UpdateAuto", "Asks GitHub when Settings opens. Installs nothing by itself.");
-        Switch(Icons.Star, Theme.Accent, "Include test versions", "UpdateBeta", "Offer early builds marked as test versions on GitHub");
+        BuildUpdates();
+        Add(Icons.Layers, Theme.Accent, "PkgMngr", "Our app for installing and updating Windows packages",
+            Btn("Get PkgMngr", (s, e) => Updates.OpenUrl(KinetikSuite.AppRepo.PkgMngr)));
         Add(Icons.Heart, Theme.Accent, "© Akila Sella Hennedige · Modified by SailHighSea", "Free software under the GNU General Public License v3", null);
     }
 
     // ---- Widget: a desktop panel with its own stats, order and look.
-    void BuildWidget()
+    void BuildWidget(string t)
+    {
+        if (t == "Setup") WidgetSetup();
+        else if (t == "Look") WidgetLook();
+        else WidgetContents();
+    }
+
+    void WidgetSetup()
     {
         Hint("A desktop panel with live bars and graphs. Drag it to move it and right-click it for quick options. Icons and colours are shared with the taskbar bar.", 48);
-
-        Header("Desktop widget");
-        Switch(Icons.Monitor, Theme.Accent, "Show desktop widget", "WidgetShow");
+        if (indexing) Switch(Icons.Monitor, Theme.Accent, "Show desktop widget", "WidgetShow");
         Add(Icons.Layers, Theme.Accent, "Placement", "Where it sits among your windows",
             Combo(new[] { "On the desktop (behind windows)", "Normal window", "Always on top" }, c.WidgetLayer, i => { c.WidgetLayer = i; Apply(); }, 230));
         Switch(Icons.Grip, Theme.Accent, "Lock position", "WidgetLocked", "Stops it being dragged by accident");
         Switch(Icons.Mouse, Theme.Accent, "Click-through when locked", "WidgetClickThrough", "Clicks pass to whatever is underneath. Unlock it from the taskbar bar's menu.");
         Switch(Icons.Spacing, Theme.Accent, "Snap to screen edges", "WidgetSnap");
         Add(Icons.Monitor, Theme.Accent, "Position", "Moves it back to the top-right corner", Btn("Reset position", (s, e) => { c.WidgetX = c.WidgetY = int.MinValue; Apply(); }));
+    }
 
-        Header("Look");
+    void WidgetLook()
+    {
         Add(Icons.Pulse, Theme.Accent, "Style", null,
             Combo(new[] { "Bars", "Graphs", "Bars and graphs", "Minimal" }, c.WidgetStyle, i => { c.WidgetStyle = i; Apply(); }, 170));
         Header("Theme");
@@ -14340,7 +14904,10 @@ class SettingsForm : Form
         Add(Icons.Clock, Theme.Accent, "Graph history", null,
             Combo(new[] { "30 seconds", "1 minute", "2 minutes", "5 minutes" }, Array.IndexOf(secs, c.WidgetGraphSecs), i => { c.WidgetGraphSecs = secs[i]; Apply(); }, 150));
 
-        Header("Contents");
+    }
+
+    void WidgetContents()
+    {
         Hint("Switch on the stats to show, and drag rows to reorder them. Dividers add a line within a group.", 30);
         var tools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Bg, Margin = new Padding(0, 0, 0, 8) };
         var addBtn = Btn("+  Add divider", (s, e) =>
@@ -14412,11 +14979,18 @@ class SettingsForm : Form
     }
 
     // ---- Game overlay: an always-on-top strip with its own stats and order, for use while gaming.
-    void BuildOverlay()
+    void BuildOverlay(string t)
+    {
+        if (t == "Setup") OverlaySetup();
+        else if (t == "Games") OverlayGames();
+        else if (t == "Look") OverlayLook();
+        else if (t == "Contents") OverlayContents();
+        else OverlayBenchmarks();
+    }
+
+    void OverlaySetup()
     {
         Hint("A slim strip that stays on top of games so you can watch your stats while you play. It shows over games in borderless or windowed mode; exclusive fullscreen hides it.", 48);
-
-        Header("Game overlay");
         Switch(Icons.Gamepad, Theme.Accent, "Show game overlay", "OverlayShow", "Always on. Turns off when \"Show automatically in games\" is on.");
         Switch(Icons.Gamepad, Theme.Accent, "Show automatically in games", "OverlayAuto", "Appears only while a fullscreen or borderless game (or one of Your games) is in front, and hides when you leave it. The hotkey hides or shows it for that game. Needs the FPS counter, except for Your games.");
         Switch(Icons.Monitor, Theme.Accent, "Move to the game's monitor", "OverlayFollow", "Jumps to the same spot on whichever monitor the game is on, and back afterwards. Needs the FPS counter.");
@@ -14441,6 +15015,10 @@ class SettingsForm : Form
         if (!Program.CanTrace)
             Add(Icons.Monitor, c.GpuColor, "FPS counter needs admin", "Frame rates are read from Windows' graphics events", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
 
+    }
+
+    void OverlayGames()
+    {
         Header("Your games");
         Hint("Apps listed here count as a game even in a window: the overlay shows while one is in front. Adding one turns on \"Show automatically in games\".", 48);
         Add(Icons.Gamepad, Theme.Accent, "Pick a running app", "Lists the apps that have a window open right now", Btn("Choose…", (s, e) => PickGame((Control)s), true));
@@ -14480,7 +15058,10 @@ class SettingsForm : Form
             Add(Icons.Gamepad, Theme.Accent, name, "Ignored by the game overlay", Btn("Remove", (s, e) => { c.OverlayBlock = KinetikSuite.AppList.Remove(c.OverlayBlock, name); Apply(); RefreshPage(); }));
         }
 
-        Header("Sessions and benchmarks");
+    }
+
+    void OverlayBenchmarks()
+    {
         Switch(Icons.List, Theme.Accent, "Session summary", "SessionSummary", "When a game closes: play time, average FPS, 1% low and peak temperatures, saved to a log. Needs the FPS counter.");
         Add(Icons.List, Theme.Accent, "Session log", "Documents\\Kinetik Stats\\Sessions.csv: one line per game session of a minute or more", Btn("Open folder", (s, e) => { Directory.CreateDirectory(GameWatch.DataDir); GameWatch.OpenFolder(GameWatch.DataDir); }));
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F11", "BenchHotkey", "Starts and stops recording a benchmark: every stat, each update, to a CSV file");
@@ -14491,14 +15072,21 @@ class SettingsForm : Form
         benchTools.Controls.Add(benchFolder);
         Add(Icons.Pulse, Theme.Accent, "Benchmarks", "Report and compare recordings", benchTools);
 
-        Header("Look");
+    }
+
+    void OverlayLook()
+    {
         Add(Icons.Text, Theme.Accent, "Labels", null,
             Combo(new[] { "Text (CPU, GPU, FPS…)", "Icons" }, c.OverlayText ? 0 : 1, i => { c.OverlayText = i == 0; Apply(); }, 190));
+        IconSetRow();
         SliderRow(Icons.Chip, Theme.Accent, "Size", "OverlayScale", 60, 250, "%");
         SliderRow(Icons.Palette, Theme.Accent, "Background opacity", "OverlayOpacity", 0, 100, "%");
 
-        Header("Contents");
-        Hint("Switch on the stats to show, and drag rows to reorder them (left → right). Icons and colours are shared with the taskbar bar.", 30);
+    }
+
+    void OverlayContents()
+    {
+        Hint("Switch on the stats to show, and drag rows to reorder them (left → right). Icons and colours are shared with the taskbar bar.", 44);
         var tools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Bg, Margin = new Padding(0, 0, 0, 8) };
         var addBtn = Btn("+  Add divider", (s, e) =>
         {
@@ -14535,12 +15123,17 @@ class SettingsForm : Form
         list.Controls.Add(arrangeList);
     }
 
-    void BuildDashboard()
+    void BuildDashboard(string t)
+    {
+        if (t == "Window") DashboardWindow();
+        else if (t == "Cards") DashboardCards();
+        else DashboardWeb();
+    }
+
+    void DashboardWindow()
     {
         Hint("Live graphs of every reading: CPU, GPU, memory, network, disk, temperatures, power, FPS and each CPU core. Switched off, they cost nothing. Switched on, the extra readings are only measured while the dashboard is open or a browser is showing it.", 64);
-
-        Header("Dashboard window");
-        Switch(Icons.Pulse, Theme.Accent, "Dashboard window", "Dashboard", "Open it from the bar's or tray icon's right-click menu, or with the hotkey");
+        if (indexing) Switch(Icons.Pulse, Theme.Accent, "Dashboard window", "Dashboard", "Open it from the bar's or tray icon's right-click menu, or with the hotkey");
         Switch(Icons.Bolt, Theme.Accent, "Hotkey: Ctrl+Shift+F9", "DashboardHotkey", "Opens the dashboard, or closes it when it's in front");
         Add(Icons.Monitor, Theme.Accent, "Open the dashboard", "Switches the window on if it's off", Btn("Open", (s, e) =>
         {
@@ -14553,6 +15146,10 @@ class SettingsForm : Form
         Add(Icons.Palette, Theme.Accent, "Theme", "Modern, or a text terminal in green, amber or yellow. The window's header and the web page have a theme picker too.",
             Combo(Dash.Themes, c.DashTheme, i => { c.DashTheme = i; Apply(); bar.RefreshDashboard(); }, 150));
 
+    }
+
+    void DashboardCards()
+    {
         Header("Layout");
         Hint("Drag the cards into order and switch off the ones you don't want. Stats you switch off aren't measured for the dashboard.", 40);
         var layout = Dash.GetLayout(c);
@@ -14612,7 +15209,10 @@ class SettingsForm : Form
             c.DashCards = ""; c.DashStats = ""; Apply(); bar.RefreshDashboard(); RefreshPage();
         }));
 
-        Header("Web dashboard");
+    }
+
+    void DashboardWeb()
+    {
         var web = new Toggle { On = c.WebDashboard };
         web.Changed += (s, e) => { c.WebDashboard = web.On; Apply(); BeginInvoke((Action)RefreshPage); };
         Add(Icons.Globe, Theme.Accent, "Web dashboard", "The same dashboard as a web page, for a browser on this PC or your phone", web);
@@ -14654,39 +15254,59 @@ class SettingsForm : Form
         try { if (!load()) return; }
         catch (Exception ex) { MessageBox.Show(this, "Couldn't load those settings.\n\n" + ex.Message, "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
         bar.Render(true);
-        var b = bar; var p = page;
+        var b = bar; var p = new KinetikSuite.SettingsRoute(section, tab).ToString();
         BeginInvoke((Action)(() => { Close(); b.OpenSettings(p); }));
     }
 
-    void BuildGeneral()
+    void IntervalRow()
     {
-        Header("Behaviour");
         var intervals = new[] { 500, 1000, 2000, 3000, 5000 };
         Add(Icons.Gauge, Theme.Accent, "Update interval", "Slower updates use less CPU",
             Combo(intervals.Select(i => (i / 1000.0) + " s").ToArray(), Array.IndexOf(intervals, c.Interval), i => { c.Interval = intervals[i]; Apply(); }, 110));
+    }
+
+    void BuildBehaviour()
+    {
         var off = new NumericUpDown { Minimum = 0, Maximum = 3000, Increment = 10, Value = Math.Max(0, Math.Min(3000, c.Offset)), Width = Theme.S(90), BackColor = Theme.CardHover, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
         Theme.Number(off);
         off.ValueChanged += (s, e) => { c.Offset = (int)off.Value; Apply(); };
         Add(Icons.Spacing, Theme.Accent, "Shift left", "Pixels between the bar and the tray icons", off);
-        Switch(Icons.Monitor, Theme.Accent, "Show stats in the taskbar", "ShowBar", "Turn off to use Kinetik only as the game overlay");
         Switch(Icons.Chip, Theme.Accent, "Left-click opens Task Manager", "ClickTaskMgr");
         Switch(Icons.Monitor, Theme.Accent, "Hide in fullscreen apps", "HideFullscreen", "Games, videos, presentations and full-screen windows (F11)");
         Switch(Icons.Monitor, Theme.Accent, "Show on all taskbars", "AllTaskbars", "A copy of the bar on every monitor's taskbar, left of its clock");
+    }
+
+    void BuildTray()
+    {
         Switch(Icons.Grid, Theme.Accent, "Show tray icon", "TrayIcon", "Click it for Settings, right-click for the menu");
-        Switch(Icons.Fan, Theme.Accent, "Animated icon", "TrayAnimate", "The bolt in the tray and taskbar icon pulses faster the busier your CPU is");
+        Switch(Icons.Fan, Theme.Accent, "Animated icon", "TrayAnimate", "The tray and taskbar icon moves faster the busier your CPU is");
+        Add(Icons.Chip, Theme.Accent, "Icon design", "The picture on the tray icon and the taskbar button",
+            Combo(new[] { "Chip and bolt" }.Concat(KinetikSuite.PixelArt.TrayNames).ToArray(), c.TrayArt, i => { c.TrayArt = i; Apply(); TrayLookChanged(); }, 170));
         Switch(Icons.Monitor, Theme.Accent, "Show on the taskbar", "TaskbarButton", "A taskbar button like other running apps. Click it for Settings.");
         var lnk = new Toggle { On = File.Exists(Shortcuts.DesktopPath) };
-        lnk.Changed += (s, e) => { if (lnk.On) Shortcuts.CreateDesktop(c.TrayStyle); else Shortcuts.RemoveDesktop(); lnk.On = File.Exists(Shortcuts.DesktopPath); };
+        lnk.Changed += (s, e) => { if (lnk.On) Shortcuts.CreateDesktop(c.TrayLook); else Shortcuts.RemoveDesktop(); lnk.On = File.Exists(Shortcuts.DesktopPath); };
         Add(Icons.Star, Theme.Accent, "Desktop shortcut", "Opens Kinetik Stats, or its Settings if it's already running", lnk);
         Add(Icons.Palette, Theme.Accent, "Icon background", "For the tray icon and the taskbar button",
             Combo(TrayIconArt.Styles.Select(x => x.Key).ToArray(), Math.Max(0, Math.Min(TrayIconArt.Styles.Length - 1, c.TrayStyle)), i =>
             {
-                c.TrayStyle = i; Apply();
-                Icon = TrayIconArt.Frame(i, SystemInformation.IconSize.Width, 0);
-                if (File.Exists(Shortcuts.DesktopPath)) Shortcuts.CreateDesktop(i); // so the shortcut's icon matches too
+                c.TrayStyle = i; Apply(); TrayLookChanged();
             }, 170));
+    }
 
-        Header("Warnings");
+    void TrayLookChanged()
+    {
+        Icon = TrayIconArt.Frame(c.TrayLook, SystemInformation.IconSize.Width, 0);
+        if (File.Exists(Shortcuts.DesktopPath)) Shortcuts.CreateDesktop(c.TrayLook); // so the shortcut's icon matches too
+    }
+
+    void IconSetRow()
+    {
+        Add(Icons.Star, Theme.Accent, "Icon set", "Stat icons on the bar, overlay and widget. Terminal colours keep warnings.",
+            Combo(new[] { "Current", "Pixel", "Pixel, terminal green", "Pixel, amber" }, c.IconSet, i => { c.IconSet = i; Apply(); RefreshPage(); }, 170));
+    }
+
+    void BuildLimits()
+    {
         Hint("Values switch to the warning colour past these limits.", 30);
         SliderRow(Icons.Chip, c.CpuColor, "CPU usage above", "WarnCpu", 50, 100, "%");
         SliderRow(Icons.Ram, c.RamColor, "RAM / VRAM usage above", "WarnRam", 50, 100, "%");
@@ -14696,15 +15316,19 @@ class SettingsForm : Form
         SliderRow((g, r, col) => Icons.Battery(g, r, col, 20), c.BatColor, "Battery below", "WarnBattery", 5, 50, "%");
         SliderRow(Icons.Signal, c.UpColor, "Ping above", "WarnPing", 20, 500, " ms");
         SliderRow(Icons.Pie, c.DiskColor, "Free disk space below", "WarnFreePct", 1, 50, "%");
+    }
 
-        Header("Notifications");
+    void BuildNotifications()
+    {
         Switch(Icons.Thermo, c.TempColor, "Hot CPU or GPU", "AlertTemps", "When either stays above its warning limit for 30 seconds");
         Switch((g, r, col) => Icons.Battery(g, r, col, 20), c.BatColor, "Low batteries", "AlertBattery", "When a Bluetooth device or the laptop drops below its warning limit");
         Switch(Icons.Pie, c.DiskColor, "Drive almost full", "AlertDisk", "When the free-space drive drops below its warning limit (at most every 6 hours)");
         Switch(Icons.Signal, c.UpColor, "High ping", "AlertPing", "When ping stays above its warning limit or times out for 30 seconds. Pings even while ping isn't shown.");
         Add(Icons.Info, Theme.Accent, "Test", "Notifications use Windows' own, so Focus assist and Do not disturb apply", Btn("Send a test", (s, e) => bar.Notify("Kinetik Stats", "Notifications are working.", null)));
+    }
 
-        Header("Profiles and backup");
+    void BuildProfiles()
+    {
         var names = Profiles.List();
         var pick = Combo(names.Count > 0 ? names.ToArray() : new[] { "(no profiles yet)" }, 0, i => { }, 170);
         pick.Enabled = names.Count > 0;
@@ -14748,6 +15372,40 @@ class SettingsForm : Form
         restore.Margin = new Padding(6, 0, 0, 0);
         backupTools.Controls.Add(restore);
         Add(Icons.Gear, Theme.Accent, "Backup", "Save every setting to a file, or restore them from one", backupTools);
+        var folderTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
+        folderTools.Controls.Add(Btn("Back up", (s, e) =>
+        {
+            try
+            {
+                c.Save(); File.WriteAllText(Program.FolderBackup, Profiles.Export(c));
+                MessageBox.Show(this, "Settings backed up to\n" + Program.FolderBackup + "\n\nAfter reinstalling Windows, Kinetik Stats offers to restore them the first time it starts from this folder.", "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                RefreshPage();
+            }
+            catch (Exception ex) { MessageBox.Show(this, "Couldn't save the backup.\n\n" + ex.Message, "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }));
+        var folderRestore = Btn("Restore", (s, e) =>
+        {
+            if (!File.Exists(Program.FolderBackup)) { MessageBox.Show(this, "There's no backup in the app folder yet.", "Kinetik Stats"); return; }
+            if (MessageBox.Show(this, "Replace the current settings with the backup from " + File.GetLastWriteTime(Program.FolderBackup).ToString("d MMM yyyy, h:mm tt") + "?", "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            LoadSettings(() => { Profiles.Import(c, File.ReadAllText(Program.FolderBackup)); c.Save(); return true; });
+        });
+        folderRestore.Margin = new Padding(6, 0, 0, 0);
+        folderTools.Controls.Add(folderRestore);
+        Add(Icons.Gear, Theme.Accent, "Backup in the app folder", "Last backup: " + (File.Exists(Program.FolderBackup) ? File.GetLastWriteTime(Program.FolderBackup).ToString("d MMM yyyy, h:mm tt") : "never") + ". Kept with the app, for after a Windows reinstall", folderTools);
+    }
+
+    void BuildStartup()
+    {
+        var startup = new Toggle { On = Program.IsStartupEnabled() };
+        startup.Changed += (s, e) => { Program.SetStartup(startup.On); startup.On = Program.IsStartupEnabled(); };
+        Add(Icons.Bolt, Theme.Accent, "Run at startup", Program.IsAdmin ? "Starts with admin rights at login (no UAC prompt)" : "Restart as admin first to enable CPU temp at startup", startup);
+        if (!Program.IsAdmin)
+            Add(Icons.Thermo, c.TempColor, "Run as administrator", "Required for an exact CPU temperature", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
+        else if (!Program.PawnIOInstalled)
+            Add(Icons.Thermo, c.TempColor, "Install the PawnIO driver", "Required for an exact CPU temperature. Downloads the official installer from GitHub.", Btn("Install PawnIO", (s, e) => InstallPawnIO((Control)s!), true));
+        else
+            Add(Icons.Thermo, c.TempColor, "Running as administrator", "CPU temperature and power are available", null);
+        IntervalRow();
         bool isPortable = Program.PortableDir != null;
         Add(Icons.Gear, Theme.Accent, "Portable mode",
             isPortable ? "On: settings and data live in KinetikStats-data next to the exe. Restart after changing." : "Keep settings and data in a folder next to the exe, not in the registry or your profile. Restart to apply.",
@@ -14770,39 +15428,6 @@ class SettingsForm : Form
                 }
                 catch (Exception ex) { MessageBox.Show(this, "Could not change portable mode in this folder. " + ex.Message, "Kinetik Stats"); }
             }));
-        var folderTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Theme.Card, Margin = Padding.Empty };
-        folderTools.Controls.Add(Btn("Back up", (s, e) =>
-        {
-            try
-            {
-                c.Save(); File.WriteAllText(Program.FolderBackup, Profiles.Export(c));
-                MessageBox.Show(this, "Settings backed up to\n" + Program.FolderBackup + "\n\nAfter reinstalling Windows, Kinetik Stats offers to restore them the first time it starts from this folder.", "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                RefreshPage();
-            }
-            catch (Exception ex) { MessageBox.Show(this, "Couldn't save the backup.\n\n" + ex.Message, "Kinetik Stats", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-        }));
-        var folderRestore = Btn("Restore", (s, e) =>
-        {
-            if (!File.Exists(Program.FolderBackup)) { MessageBox.Show(this, "There's no backup in the app folder yet.", "Kinetik Stats"); return; }
-            if (MessageBox.Show(this, "Replace the current settings with the backup from " + File.GetLastWriteTime(Program.FolderBackup).ToString("d MMM yyyy, h:mm tt") + "?", "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            LoadSettings(() => { Profiles.Import(c, File.ReadAllText(Program.FolderBackup)); c.Save(); return true; });
-        });
-        folderRestore.Margin = new Padding(6, 0, 0, 0);
-        folderTools.Controls.Add(folderRestore);
-        Add(Icons.Gear, Theme.Accent, "Backup in the app folder", "Last backup: " + (File.Exists(Program.FolderBackup) ? File.GetLastWriteTime(Program.FolderBackup).ToString("d MMM yyyy, h:mm tt") : "never") + ". Kept with the app, for after a Windows reinstall", folderTools);
-
-        Header("Startup & permissions");
-        var startup = new Toggle { On = Program.IsStartupEnabled() };
-        startup.Changed += (s, e) => { Program.SetStartup(startup.On); startup.On = Program.IsStartupEnabled(); };
-        Add(Icons.Bolt, Theme.Accent, "Run at startup", Program.IsAdmin ? "Starts with admin rights at login (no UAC prompt)" : "Restart as admin first to enable CPU temp at startup", startup);
-        if (!Program.IsAdmin)
-            Add(Icons.Thermo, c.TempColor, "Run as administrator", "Required for an exact CPU temperature", Btn("Restart as admin", (s, e) => Program.RestartAsAdmin(), true));
-        else if (!Program.PawnIOInstalled)
-            Add(Icons.Thermo, c.TempColor, "Install the PawnIO driver", "Required for an exact CPU temperature. Downloads the official installer from GitHub.", Btn("Install PawnIO", (s, e) => InstallPawnIO((Control)s!), true));
-        else
-            Add(Icons.Thermo, c.TempColor, "Running as administrator", "CPU temperature and power are available", null);
-
-        Header("Reset");
         Add(Icons.Gear, Theme.Sub, "Restore default settings", "Every option, including the order and custom icons", Btn("Reset", (s, e) =>
         {
             if (MessageBox.Show(this, "Reset every setting to its default?", "Kinetik Stats", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;

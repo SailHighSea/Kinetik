@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <!-- Kinetik Stats: WinForms on .NET 8. The Windows SDK target brings the media-controls projection (Now playing). -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -41,7 +41,7 @@
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="KinetikStats.cs;SuiteSupport.cs" />
+    <Compile Include="KinetikStats.cs;SuiteSupport.cs;SettingsMap.cs;PixelArt.cs" />
     <EmbeddedResource Include="icon.ico" LogicalName="icon.ico" />
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
     <!-- Brought in by LibreHardwareMonitor for Linux; its native DLLs have no use on Windows. -->

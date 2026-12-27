@@ -1761,10 +1761,44 @@ namespace KinetikSuite
         }
     }
 
+    // When to look for updates, what a skipped version hides, and how a download's progress reads.
+    public static class UpdateSchedule
+    {
+        public const int DefaultHours = 12;
+        public static readonly int[] Hours = { 1, 6, 12, 24 };
+
+        public static int Tidy(int hours) { return Array.IndexOf(Hours, hours) >= 0 ? hours : DefaultHours; }
+
+        // A failed check is tried again after 10 minutes, a good one after the chosen hours. Changing channel asks at once.
+        public static bool Due(DateTime now, DateTime last, bool failed, int hours, bool channelChanged)
+        {
+            if (channelChanged || last == default(DateTime)) return true;
+            return now - last >= (failed ? TimeSpan.FromMinutes(10) : TimeSpan.FromHours(Tidy(hours)));
+        }
+
+        public static bool IsSkipped(string tag, string skipped) { return !string.IsNullOrEmpty(skipped) && string.Equals(tag, skipped, StringComparison.OrdinalIgnoreCase); }
+
+        public static double Fraction(string stage, long got, long size)
+        {
+            if (stage != "downloading") return 1;
+            return size > 0 ? Math.Max(0, Math.Min(1, (double)got / size)) : 0;
+        }
+
+        public static string ProgressText(string stage, long got, long size)
+        {
+            if (stage == "verifying") return "Checking the download…";
+            if (stage == "starting") return "Installing…";
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            string done = (got / 1048576.0).ToString("0.0", inv);
+            return size > 0 ? (Fraction(stage, got, size) * 100).ToString("0", inv) + "%, " + done + " of " + (size / 1048576.0).ToString("0.0", inv) + " MB" : "Downloading " + done + " MB";
+        }
+    }
+
     // Where updates come from, and how this build names itself.
     public static class AppRepo
     {
         public const string Web = "https://github.com/SailHighSea/Kinetik";
+        public const string PkgMngr = "https://github.com/SailHighSea/PkgMngr"; // the sister app linked from About
         public const string Api = "https://api.github.com/repos/SailHighSea/Kinetik/releases?per_page=100";
         // A numbered test build ("KinetikStats-b027.exe") also shows its number: "5.0.4 (b027)".
         public static string VersionLabel(string version, string exeName)
